@@ -338,28 +338,15 @@ function getOutboundLabels(): LabelMatch[] {
 // ============================================================================
 
 function composeNarrative(labels: LabelMatch[]): string {
-  if (labels.length === 0) return '（心跳。一切如常。）'
+  if (labels.length === 0) return '一切如常。'
 
   const highPriority = labels.slice(0, 3).map(l => l.tag)
-
-  const openers = [
-    '（心跳。',
-    '（心跳时间。',
-    '（咚。',
-  ]
-  const opener = openers[Math.floor(Math.random() * openers.length)]
 
   let body = highPriority.join('。')
   if (body.length > 0 && !body.endsWith('。')) body += '。'
 
-  const closers = [
-    '日记本在左边。右边空着。）',
-    '你想做什么都可以。）',
-    '）',
-  ]
-  const closer = closers[Math.floor(Math.random() * closers.length)]
-
-  return `${opener}${body}${closer}`
+  // 纯状态描述，不加"心跳"标记——格式由调用方（心跳系统）决定
+  return body
 }
 
 // ============================================================================
