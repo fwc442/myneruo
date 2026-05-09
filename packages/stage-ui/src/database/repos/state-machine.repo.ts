@@ -196,7 +196,7 @@ function loadRules(): DecayRule[] {
     const raw = localStorage.getItem(STORAGE_KEY_RULES)
     if (raw) return JSON.parse(raw)
   } catch { /* ignore */ }
-  return structuredClone(DEFAULT_DECAY_RULES)
+  return DEFAULT_DECAY_RULES.map(r => ({ ...r }))
 }
 
 function saveRules(r: DecayRule[]): void {
@@ -208,7 +208,7 @@ function loadOutbound(): OutboundLabel[] {
     const raw = localStorage.getItem(STORAGE_KEY_OUTBOUND)
     if (raw) return JSON.parse(raw)
   } catch { /* ignore */ }
-  return structuredClone(DEFAULT_OUTBOUND_LABELS)
+  return DEFAULT_OUTBOUND_LABELS.map(l => ({ ...l }))
 }
 
 function saveOutbound(l: OutboundLabel[]): void {
@@ -220,7 +220,7 @@ function loadInbound(): InboundLabel[] {
     const raw = localStorage.getItem(STORAGE_KEY_INBOUND)
     if (raw) return JSON.parse(raw)
   } catch { /* ignore */ }
-  return structuredClone(DEFAULT_INBOUND_LABELS)
+  return DEFAULT_INBOUND_LABELS.map(l => ({ ...l }))
 }
 
 function saveInbound(l: InboundLabel[]): void {
@@ -228,14 +228,37 @@ function saveInbound(l: InboundLabel[]): void {
 }
 
 // ============================================================================
-// 运行时状态（模块级单例）
+// 运行时状态（懒加载：首次访问时才初始化，避免 import 时阻塞应用启动）
 // ============================================================================
 
-let params: StateParams = loadParams()
-let decayRules: DecayRule[] = loadRules()
-let outboundLabels: OutboundLabel[] = loadOutbound()
-let inboundLabels: InboundLabel[] = loadInbound()
-let lastTickAt = Date.now()
+let params: StateParams
+let decayRules: DecayRule[]
+let outboundLabels: OutboundLabel[]
+let inboundLabels: InboundLabel[]
+let lastTickAt = 0
+let initialized = false
+
+function ensureInit(): void {
+  if (initialized) return
+  try {
+    params = loadParams()
+    decayRules = loadRules()
+    outboundLabels = loadOutbound()
+    inboundLabels = loadInbound()
+    lastTickAt = Date.now()
+    initialized = true
+    console.log('[状态机] 初始化完成')
+  } catch (err) {
+    console.error('[状态机] 初始化失败，使用默认值:', err)
+    // 降级：全部使用内存默认值，不读 localStorage
+    params = { energy: 80, mood: 60, loneliness: 20, expression: 30, entertainment: 50, creativity: 40 }
+    decayRules = [...DEFAULT_DECAY_RULES]
+    outboundLabels = [...DEFAULT_OUTBOUND_LABELS]
+    inboundLabels = [...DEFAULT_INBOUND_LABELS]
+    lastTickAt = Date.now()
+    initialized = true
+  }
+}
 
 // ============================================================================
 // 条件求值
@@ -264,6 +287,7 @@ function evalCondition(condition: string | null, p: StateParams): boolean {
 // ============================================================================
 
 function tick(seconds?: number): StateParams {
+  ensureInit()
   if (seconds === undefined) {
     const now = Date.now()
     seconds = (now - lastTickAt) / 1000
@@ -392,7 +416,7 @@ function rulesImport(json: string): boolean {
 }
 
 function rulesReset(): void {
-  decayRules = structuredClone(DEFAULT_DECAY_RULES)
+  decayRules = DEFAULT_DECAY_RULES.map(r => ({ ...r }))
   saveRules(decayRules)
 }
 
@@ -435,7 +459,7 @@ function labelsImport(json: string): boolean {
 
 function labelsReset(): void {
   outboundLabels = structuredClone(DEFAULT_OUTBOUND_LABELS)
-  inboundLabels = structuredClone(DEFAULT_INBOUND_LABELS)
+  inboundLabels = DEFAULT_INBOUND_LABELS.map(l => ({ ...l }))
   saveOutbound(outboundLabels)
   saveInbound(inboundLabels)
 }
@@ -543,10 +567,10 @@ export const stateMachine = {
   tick,
 
   /** 手动设置某个参数值（0-100），控制台调试用 */
-  set: setParam,
+  set: (name: keyof StateParams, value: number) => { ensureInit(); return setParam(name, value) },
 
   /** 模拟蝉调用 feel：选标签 → 入向查表 → 改参数。自定义标签自动创建 */
-  feel,
+  feel: (tag: string) => { ensureInit(); return feel(tag) },
 
   /** 系统事件触发入向标签（如 '球说话'、'写日记'、'心跳'） */
   applyEvent: (eventName: string) => {
@@ -564,20 +588,20 @@ export const stateMachine = {
   },
 
   // 衰减规则
-  rules,
-  rulesExport,
-  rulesImport,
-  rulesReset,
+  rules: () => { ensureInit(); rules() },
+  rulesExport: () => { ensureInit(); return rulesExport() },
+  rulesImport: (json: string) => { ensureInit(); return rulesImport(json) },
+  rulesReset: () => { ensureInit(); rulesReset() },
 
   // 标签库
-  labelsOut,
-  labelsIn,
-  labelsExport,
-  labelsImport,
-  labelsReset,
+  labelsOut: () => { ensureInit(); labelsOut() },
+  labelsIn: () => { ensureInit(); labelsIn() },
+  labelsExport: () => { ensureInit(); return labelsExport() },
+  labelsImport: (json: string) => { ensureInit(); return labelsImport(json) },
+  labelsReset: () => { ensureInit(); labelsReset() },
 
   // 可视化
-  view,
+  view: () => { ensureInit(); view() },
 
   // 内部引用（供 feel 工具读取）
   getOutboundLabelsRaw: () => outboundLabels,

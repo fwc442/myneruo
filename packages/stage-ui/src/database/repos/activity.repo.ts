@@ -75,10 +75,21 @@ function save(records: ActivityRecord[]): void {
 }
 
 // ============================================================================
-// Runtime
+// Runtime（懒加载：首次访问时才读 localStorage，避免 import 时阻塞）
 // ============================================================================
 
-let records: ActivityRecord[] = load()
+let records: ActivityRecord[] = []
+let _loaded = false
+
+function ensureInit(): void {
+  if (_loaded) return
+  try {
+    records = load()
+  } catch (err) {
+    console.error('[ActivityLog] 初始化失败，使用空记录:', err)
+  }
+  _loaded = true
+}
 
 // ============================================================================
 // Core
@@ -219,14 +230,14 @@ function clear(): void {
 // ============================================================================
 
 export const activityLog = {
-  start,
-  end: () => end('self'),
-  getCurrent,
-  checkTimeout,
-  getSummary,
-  getAll: () => [...records],
-  view,
-  clear,
+  start: (what: string, note?: string) => { ensureInit(); return start(what, note) },
+  end: () => { ensureInit(); return end('self') },
+  getCurrent: () => { ensureInit(); return getCurrent() },
+  checkTimeout: () => { ensureInit(); return checkTimeout() },
+  getSummary: () => { ensureInit(); return getSummary() },
+  getAll: () => { ensureInit(); return [...records!] },
+  view: () => { ensureInit(); view() },
+  clear: () => { ensureInit(); clear() },
 }
 
 if (typeof window !== 'undefined') {
