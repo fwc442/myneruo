@@ -9,13 +9,15 @@ import { uniqBy } from 'es-toolkit'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
-import { createDiaryReadTool, createDiaryTool, createFeelTool, createSparkCommandTool, debug, mcp } from '../tools'
+import { createActivityTool, createDiaryReadTool, createDiaryTool, createFeelTool, createSparkCommandTool, debug, mcp } from '../tools'
 // Side-effect import: mounts window.seedRepo for console access
 import '../database/repos/seed.repo'
 // Side-effect import: mounts window.heartbeat for console access
 import '../database/repos/heartbeat.repo'
 // Side-effect import: mounts window.stateMachine for console access
 import '../database/repos/state-machine.repo'
+// Side-effect import: mounts window.activityLog for console access
+import '../database/repos/activity.repo'
 import { useCharacterNotebookStore } from './character/notebook'
 import { useLlmToolsStore } from './llm-tools'
 import { useModsServerChannelStore } from './mods/api/channel-server'
@@ -82,6 +84,7 @@ export const useLLM = defineStore('llm', () => {
               }),
               ...await createDiaryReadTool(),
               ...await createFeelTool(),
+              ...await createActivityTool(),
             ].toReversed(),
             tool => toolNameFrom(tool) ?? tool,
           ).toReversed()

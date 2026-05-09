@@ -39,6 +39,7 @@ import { useChatOrchestratorStore } from '../../stores/chat'
 import { useChatSessionStore } from '../../stores/chat/session-store'
 import { useConsciousnessStore } from '../../stores/modules/consciousness'
 import { useProvidersStore } from '../../stores/providers'
+import { activityLog } from './activity.repo'
 import { stateMachine } from './state-machine.repo'
 
 // 沉默阈值：此时间内无 user/assistant 消息 → 完整脉搏
@@ -89,6 +90,7 @@ function generateHeartbeatMessage(): string {
   const messages = sessionId ? (chatSession.sessionMessages[sessionId] || []) : []
 
   stateMachine.tick()
+  activityLog.checkTimeout()
 
   const topicHook = extractTopicHook(messages)
   if (topicHook) {
@@ -100,18 +102,21 @@ function generateHeartbeatMessage(): string {
     if (params.mood < 20) hints.push('心情不太对')
     if (params.energy < 10) {
       // 精力崩溃 → 薄脉搏不足以描述状态，升级为完整脉搏
-      return stateMachine.getNarrative()
+      const narrative = stateMachine.getNarrative()
+      const activitySummary = activityLog.getSummary()
+      return activitySummary ? `${narrative}\n${activitySummary}` : narrative
     }
 
     if (hints.length > 0) {
-      // 薄脉搏 + 标签提醒：在话题钩子后追加
       return `${topicHook.slice(0, -1)} ${hints.join('，')}。）`
     }
     return topicHook
   }
 
-  // 沉默 → 完整脉搏：状态机出向标签 → 叙事拼装
-  return stateMachine.getNarrative()
+  // 沉默 → 完整脉搏：状态叙事 + 活动摘要
+  const narrative = stateMachine.getNarrative()
+  const activitySummary = activityLog.getSummary()
+  return activitySummary ? `${narrative}\n${activitySummary}` : narrative
 }
 
 /**

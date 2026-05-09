@@ -1,3 +1,4 @@
+export * from './activity'
 export * from './character'
 export * from './debug'
 export * from './diary'
