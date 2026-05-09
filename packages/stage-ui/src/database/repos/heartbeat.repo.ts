@@ -22,10 +22,13 @@
  *
  * ## 控制台
  *
- *   window.heartbeat.send()            手动发送
- *   window.heartbeat.start()           启动双定时器
- *   window.heartbeat.stop()            停止
- *   window.heartbeat.status()          查看状态
+ *   heartbeat.send()               手动触发一次薄脉搏
+ *   heartbeat.send('自定义内容')    手动发自定义消息
+ *   heartbeat.start()              启动（薄 2.5min + 完 20min，无需参数）
+ *   heartbeat.stop()               停止
+ *   heartbeat.status()             查看状态 + 蝉的参数概要
+ *   heartbeat._previewThin()       预览下条薄脉搏 { narrative, chatLine, isEmpty }
+ *   heartbeat._previewFull()       预览下条完整脉搏 { narrative, chatLine }
  */
 
 import type { ChatProvider } from '@xsai-ext/providers/utils'
@@ -285,7 +288,14 @@ function status(): { running: boolean; thinEmptyCount: number } {
 // Export
 // ============================================================================
 
-export const heartbeat = { send, start, stop, status }
+export const heartbeat = {
+  send,
+  start,
+  stop,
+  status,
+  _previewThin: () => generateThinPulseContent(),
+  _previewFull: () => generateFullPulseContent(),
+}
 
 if (typeof window !== 'undefined') {
   ;(window as any).heartbeat = heartbeat
