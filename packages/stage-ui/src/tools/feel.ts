@@ -56,13 +56,10 @@ export async function createFeelTool() {
 
         // 交给状态机：先匹配入向标签，匹配不上则自动创建
         const result = stateMachine.feel(tag)
-        const p = result.params
 
         if (result.changed) {
-          // 返回简短的确认，不暴露数字
-          const mood = p.mood > 70 ? '心情不错' : p.mood < 30 ? '有点低落' : '心情一般'
-          const lonely = p.loneliness > 70 ? '有点闷' : '还行'
-          return `✓ 知道了。${mood}，${lonely}。`
+          // 回应蝉说的内容，不暴露数字也不汇报无关参数
+          return `✓ 嗯。"${tag}"——收到。`
         }
         return '✓ 嗯。'
       },

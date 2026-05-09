@@ -60,6 +60,9 @@ function extractTopicHook(messages: ChatHistoryItem[]): string | null {
   const now = Date.now()
   const recent = messages.filter(m => {
     if (!m.createdAt) return false
+    // 过滤掉心跳消息本身，防止递归引用
+    const content = typeof m.content === 'string' ? m.content : ''
+    if (content.startsWith('（心跳') || content.startsWith('（咚')) return false
     return (now - m.createdAt) < SILENCE_MS && (m.role === 'user' || m.role === 'assistant')
   }).slice(-5)
 
