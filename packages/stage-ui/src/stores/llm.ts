@@ -60,10 +60,18 @@ export const useLLM = defineStore('llm', () => {
         })
       }
 
+      // 注入待处理的心跳叙事（作为系统消息，不在聊天栏显示）
+      const pendingHeartbeat = (window as any).__heartbeatNarrative as string | undefined
+      const augmentedMessages = [...messages]
+      if (pendingHeartbeat) {
+        augmentedMessages.push({ role: 'system', content: pendingHeartbeat } as Message)
+        delete (window as any).__heartbeatNarrative
+      }
+
       await coreStreamFrom({
         model,
         chatProvider,
-        messages,
+        messages: augmentedMessages,
         options: { ...options, toolsCompatibility: toolsCompatibility.value },
         builtinToolsResolver: async () => {
           await llmToolsStore.awaitPendingRegistrations()
