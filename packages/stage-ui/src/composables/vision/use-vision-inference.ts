@@ -3,10 +3,10 @@ import type { CommonContentPart, Message } from '@xsai/shared-chat'
 
 import type { VisionWorkloadId } from './use-vision-workloads'
 
+import { streamFrom as coreStreamFrom } from '@proj-airi/core-agent'
 import { storeToRefs } from 'pinia'
 import { ref } from 'vue'
 
-import { useLLM } from '../../stores/llm'
 import { useVisionStore } from '../../stores/modules/vision'
 import { useProvidersStore } from '../../stores/providers'
 import { getVisionWorkload } from './use-vision-workloads'
@@ -35,7 +35,6 @@ function parseDataUrl(dataUrl: string) {
 }
 
 export function useVisionInference() {
-  const llmStore = useLLM()
   const providersStore = useProvidersStore()
   const visionStore = useVisionStore()
   const { activeProvider, activeModel, ollamaThinkingEnabled } = storeToRefs(visionStore)
@@ -62,8 +61,13 @@ export function useVisionInference() {
       } satisfies ChatProvider
       : provider
 
+    // 连续性：把上一帧的描述作为上下文，让模型感知变化
+    const previousContext = lastText.value
+      ? `\n\n上一帧你看到的是：${lastText.value}\n\n请描述当前画面。如果画面有变化，请说明发生了什么。`
+      : ''
+
     const contentParts: CommonContentPart[] = [
-      { type: 'text', text: prompt },
+      { type: 'text', text: prompt + previousContext },
       {
         type: 'image_url',
         image_url: {
@@ -83,12 +87,18 @@ export function useVisionInference() {
     }, VISION_INFERENCE_TIMEOUT_MS)
 
     try {
-      await llmStore.stream(activeModel.value, visionProvider, messages, {
-        abortSignal: abortController.signal,
-        onStreamEvent: (event) => {
-          if (event.type === 'text-delta') {
-            buffer += event.text
-          }
+      // 直接调 coreStreamFrom，不走 llmStore.stream()——避免注入蝉的角色卡、状态、工具
+      await coreStreamFrom({
+        model: activeModel.value,
+        chatProvider: visionProvider,
+        messages,
+        options: {
+          abortSignal: abortController.signal,
+          onStreamEvent: (event) => {
+            if (event.type === 'text-delta') {
+              buffer += event.text
+            }
+          },
         },
       })
     }

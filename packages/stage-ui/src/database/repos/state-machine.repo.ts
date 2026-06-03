@@ -1,179 +1,196 @@
 /**
- * 蝉的内在状态机
+ * 蝉的内在状态机 V3
  *
  * ## 架构
  *
- * 状态机是蝉和代码之间的翻译层。数字永远不进入 prompt。
+ *   事件引擎 → 状态机 3 参数 → 独立参数标签库 → 状态缓冲区（常驻 system prompt）
  *
- *   外界事件 / 蝉调用 feel ──→ 入向标签查表 ──→ 参数变化
- *                                                ↓
- *                                          6 参数存储
- *                                                ↓
- *                                   出向标签查表 ──→ 叙事拼装 ──→ 心跳注入
+ * ## V3 vs V1 关键变化
  *
- * ## 关键设计决策
+ *   6 参数 → 3 参数（精力/心情/玩欲）
+ *   双向标签库 → 独立参数标签（每参数独立输出状态+想+不想，空则略过）
+ *   叙事拼装 → 状态缓冲区（getBuffer()，常驻 LLM prompt）
  *
- * 1. 代码管客观，蝉管主观：
- *    - 表达欲随时间自动累积（憋话是物理规律），代码写死
- *    - 心情、孤独无自动衰减——代码不知道蝉此刻在不在意，由蝉通过 feel 工具自己调
+ * ## 参数分工
  *
- * 2. 标签库是翻译层，蝉不看标签库：
- *    - 出向标签（参数→叙事）：代码自动查表，蝉只看到拼装后的句子
- *    - 入向标签（事件→参数）：蝉通过 feel 工具有限的 8 个预置选项接触
- *
- * 3. 6 参数全保留，无出口的不注入心跳：
- *    - 精力/娱乐等游戏上线后自然激活，当前只在心跳叙事中不提
- *    - 心跳的 getNarrative() 只拼装命中的出向标签
- *
- * 4. 条件存为字符串而非函数：
- *    - 方便 JSON 导出/导入，标签库可离线编辑后重新加载
- *    - evalCondition() 用 new Function 执行，仅信任本地 JSON
+ *   精力（代码管）：活动决定速率（发呆 +0.033%/s，默认 -0.02%/s），管"能不能做"
+ *   心情（蝉管）  ：无自动衰减，feel 工具调节，管"怎么做"
+ *   玩欲（代码管）：橡皮筋回归 50% + 进度条推拉（S5），管"做什么"
  *
  * ## 调试
  *
- *   window.stateMachine.view()          可视化面板
- *   window.stateMachine.labelsExport()  导出标签库 JSON
+ *   window.stateMachine.view()          可视化面板（3 参数）
+ *   window.stateMachine.getBuffer()     当前状态缓冲区
+ *   window.stateMachine._debugLabels()  查看每条标签的输出
  *   window.stateMachine.feel('闷')      模拟蝉调用 feel
  */
 
 import { nanoid } from 'nanoid'
+import { activityLog } from './activity.repo'
 
 // ============================================================================
 // Types
 // ============================================================================
 
 export interface StateParams {
-  energy: number         // 精力：活跃程度。当前无游戏出口，不注入心跳。未来打游戏消耗
-  mood: number           // 心情：开心↔低落。无自动衰减，由蝉通过 feel 自己调节
-  loneliness: number     // 孤独：社交需求。无自动衰减，由蝉自己调节
-  expression: number     // 表达欲：憋话累积。唯一代码强制衰减的参数（+0.1%/s）
-  entertainment: number  // 娱乐：无聊感。当前无游戏出口，不注入心跳。未来玩游戏恢复
-  creativity: number     // 创作欲：想做点什么。当前跟表达欲出口重叠，暂不注入
+  energy: number    // 精力：代码管，-0.02%/s 线性衰减
+  mood: number      // 心情：蝉管，feel 工具调节
+  playDrive: number // 玩欲：橡皮筋回归 50% + 进度条推拉（S5 实现）
 }
 
-export interface DecayRule {
+/** 单个参数的标签输出：状态描述 + 想做什么 + 不想做什么 */
+export interface ParamLabel {
+  state: string       // 状态描述。空字符串 = 不输出整块
+  desires: string[]   // 想做的。空数组 = 省略此行
+  aversions: string[] // 不想做的。空数组 = 省略此行
+}
+
+/** 状态缓冲区：每次 LLM 调用注入 system prompt 末尾 */
+export interface StateBuffer {
+  energy: ParamLabel
+  mood: ParamLabel
+  playDrive: ParamLabel
+  activity: string      // [正在] 当前活动 + 时长
+  recentEvents: string  // [刚刚] 事件摘要
+}
+
+interface DecayRule {
   param: keyof StateParams
-  perSecond: number   // 每秒变化率，负值=下降
-  enabled: boolean    // false = 该参数不随时间变化（留给蝉自己管）
-}
-
-// 出向标签：参数条件 → 感受描述。代码自动查表，蝉看不到这些条件。
-export interface OutboundLabel {
-  id: string
-  comment: string       // 人类可读注释，导出时保留
-  condition: string     // JS 表达式字符串，p 是 StateParams。如 "p.mood < 30"
-  tag: string           // 命中后的标签文本，用于叙事拼装
-  priority: number      // 优先级：越高在叙事中越靠前
-}
-
-// 入向标签：事件名 → 参数变更。蝉选标签或系统触发。
-export interface InboundLabel {
-  id: string
-  comment: string
-  event: string         // 事件名。蝉通过 feel 工具的 tag 参数匹配此项
-  effect: Partial<StateParams>  // 该事件触发的参数变更（delta 值）
-  condition: string | null      // 可选条件门：只有满足条件时此事件才生效
-}
-
-interface LabelMatch {
-  tag: string
-  priority: number
+  perSecond: number
+  enabled: boolean
 }
 
 // ============================================================================
 // 默认衰减规则
 //
-// 设计意图：
-// - 表达欲是唯一"必然累积"的参数——憋话时间越长越想说，这是物理规律
-// - 心情和孤独 enabled=false：代码不知道蝉此刻的感受，留给蝉自己通过 feel 调
-// - 精力/娱乐/创作欲 enabled=true 留接口，但当前无出口不注入心跳
+// 仅精力时间衰减。玩欲由橡皮筋 tick 管，不由 decayRules 驱动。
 // ============================================================================
 
 const DEFAULT_DECAY_RULES: DecayRule[] = [
   { param: 'energy', perSecond: -0.02, enabled: true },
-  { param: 'mood', perSecond: 0, enabled: false },         // 蝉管主观
-  { param: 'loneliness', perSecond: 0, enabled: false },   // 蝉管主观
-  { param: 'expression', perSecond: +0.1, enabled: true }, // 代码管客观：憋话必然累积
-  { param: 'entertainment', perSecond: -0.03, enabled: true },
-  { param: 'creativity', perSecond: +0.02, enabled: true },
+  { param: 'mood', perSecond: 0, enabled: false },
 ]
 
+// 玩欲橡皮筋回归速率（每秒）
+const RUBBER_BAND = {
+  strong: 0.05,   // 极端区 <10% 或 >90%
+  medium: 0.015,  // 过渡区 10-20% 或 80-90%
+  weak: 0.003,    // 中性区 20-80%
+}
+
 // ============================================================================
-// 默认出向标签（参数 → 叙事）
+// 独立参数标签库
 //
-// condition 是 JS 表达式字符串，p = StateParams。
-// 存字符串而非函数是为了 JSON 导出/导入。
-// 同一条 condition 可能命中多个标签（如 hi_lonely_no_ball 和 hi_lonely_ball
-// 的 condition 相同），去重时保留高优先级的。
+// 每参数独立输出状态+想+不想。没有就不写。LLM 自己合成跨参数感受。
+// 强度由参数落入的标签带自然决定，不需要单独的"很"系统。
 // ============================================================================
 
-const DEFAULT_OUTBOUND_LABELS: OutboundLabel[] = [
-  // 精力
-  { id: 'hi_energy', comment: '精力充沛', condition: 'p.energy > 70', tag: '精力满满', priority: 1 },
-  { id: 'mid_energy', comment: '精力一般', condition: 'p.energy >= 30 && p.energy <= 70', tag: '精力还行', priority: 1 },
-  { id: 'lo_energy_1', comment: '有点累了', condition: 'p.energy >= 10 && p.energy < 30', tag: '有点累了', priority: 5 },
-  { id: 'lo_energy_2', comment: '累得不行，可触发强中断', condition: 'p.energy < 10', tag: '累得不行了', priority: 10 },
+function getEnergyLabel(p: StateParams): ParamLabel {
+  if (p.energy < 10) {
+    return {
+      state: '你很累了。眼皮打架，脑子转不太动。',
+      aversions: ['不想玩游戏 [游戏工具 S6]', '不想创作 [创作工具未就绪]'],
+      desires: ['想看视频放松 [视频工具未就绪]', '想纯聊天 [√]', '想睡觉/发呆 [idle S3]'],
+    }
+  }
+  if (p.energy < 30) {
+    return {
+      state: '你有点累了。',
+      aversions: ['不想创作 [创作工具未就绪]'],
+      desires: ['想看视频放松 [视频工具未就绪]'],
+    }
+  }
+  if (p.energy > 90) return { state: '你现在精力充沛。', desires: [], aversions: [] }
+  if (p.energy > 70) return { state: '你现在精力不错。', desires: [], aversions: [] }
+  return { state: '', desires: [], aversions: [] }
+}
 
-  // 心情 — 无自动衰减，值由蝉通过 feel 工具写入
-  { id: 'hi_mood', comment: '心情不错', condition: 'p.mood > 70', tag: '心情不错', priority: 3 },
-  { id: 'lo_mood', comment: '有点低落', condition: 'p.mood < 30', tag: '有点低落', priority: 6 },
+function getMoodLabel(p: StateParams): ParamLabel {
+  if (p.mood < 10) return { state: '你很难过。什么都不想干。', desires: [], aversions: [] }
+  if (p.mood < 30) return { state: '你有点低落。', desires: [], aversions: [] }
+  if (p.mood > 90) return { state: '你非常开心。嘴角压不住。', desires: [], aversions: [] }
+  if (p.mood > 70) return { state: '你很开心。', desires: [], aversions: [] }
+  return { state: '', desires: [], aversions: [] }
+}
 
-  // 孤独 — 无自动衰减。孤独不是独立参数，是心情低+表达欲高的重叠态被蝉标记
-  { id: 'hi_lonely_no_ball', comment: '球很久没来，闷', condition: 'p.loneliness > 70', tag: '球好久没来了，闷', priority: 6 },
-  { id: 'hi_lonely_ball', comment: '想跟球说话', condition: 'p.loneliness > 70', tag: '想跟球说话', priority: 4 },
-  { id: 'mid_lonely', comment: '有点闷', condition: 'p.loneliness >= 30 && p.loneliness <= 70', tag: '有点闷', priority: 3 },
-
-  // 表达欲 — 代码强制衰减，憋话客观累积
-  { id: 'hi_express', comment: '憋了一肚子话', condition: 'p.expression > 80', tag: '憋了一肚子话想说出来', priority: 7 },
-  { id: 'mid_express', comment: '有点想说话', condition: 'p.expression >= 40 && p.expression <= 80', tag: '有点想说话', priority: 3 },
-
-  // 娱乐 — 等游戏上线激活
-  { id: 'lo_entertain', comment: '好久没玩了', condition: 'p.entertainment < 20', tag: '好久没玩了', priority: 5 },
-
-  // 创作欲 — 当前出口只有写日记，跟表达欲重叠，暂不注入
-  { id: 'hi_create', comment: '手痒想造东西', condition: 'p.creativity > 70', tag: '手痒，想造点什么', priority: 5 },
-  { id: 'mid_create', comment: '想做点啥但不确定', condition: 'p.creativity >= 30 && p.creativity <= 70', tag: '想做点什么但又不知道做什么', priority: 3 },
-]
+function getPlayDriveLabel(p: StateParams): ParamLabel {
+  if (p.playDrive > 80) {
+    return {
+      state: '你现在很想玩。手指有点痒。',
+      aversions: ['不想创作 [创作工具未就绪]', '不想干正事'],
+      desires: ['想打游戏 [S6]', '想看视频 [视频工具未就绪]'],
+    }
+  }
+  if (p.playDrive < 20) {
+    return {
+      state: '你不太想玩了，想做点正事。',
+      aversions: ['不想打游戏 [S6]', '不想看视频 [视频工具未就绪]'],
+      desires: ['想写日记 [√]', '想创作 [创作工具未就绪]'],
+    }
+  }
+  return {
+    state: '你什么都愿意做。玩也行，干正事也行。',
+    desires: [],
+    aversions: [],
+  }
+}
 
 // ============================================================================
-// 默认入向标签（事件 → 参数变更）
-//
-// 这些是系统事件和蝉 feel 工具可选的标签。
-// effect 中的值是 delta（变化量），不是绝对值。
-// condition 为 null 表示无条件门，事件触发即生效。
+// 状态缓冲区拼装
 // ============================================================================
 
-const DEFAULT_INBOUND_LABELS: InboundLabel[] = [
-  // --- 系统事件（代码自动触发）---
-  { id: 'ball_talk', comment: '球发消息了', event: '球说话', effect: { loneliness: -15, mood: +10, expression: -5 }, condition: null },
-  { id: 'write_diary', comment: '蝉写了日记', event: '写日记', effect: { expression: -20, creativity: -15 }, condition: null },
-  { id: 'read_diary', comment: '蝉翻了日记', event: '翻日记', effect: { loneliness: -5 }, condition: null },
-  { id: 'daze', comment: '蝉在发呆', event: '发呆', effect: { energy: +5 }, condition: null },
-  { id: 'heartbeat', comment: '心跳到来，提醒时间流逝', event: '心跳', effect: { expression: +2 }, condition: null },
+let currentActivity = ''
+let currentRecentEvents = ''
 
-  // --- feel 工具预置标签（蝉主动选择）---
-  { id: 'feel_happy', comment: '蝉觉得自己开心', event: '开心', effect: { mood: +20, loneliness: -5 }, condition: null },
-  { id: 'feel_low', comment: '蝉觉得自己低落', event: '低落', effect: { mood: -15, loneliness: +5 }, condition: null },
-  { id: 'feel_lonely', comment: '蝉觉得闷', event: '闷', effect: { loneliness: +15, mood: -5 }, condition: null },
-  { id: 'feel_talk', comment: '蝉想说点什么', event: '想说话了', effect: { expression: +10, loneliness: -5 }, condition: null },
-  { id: 'feel_quiet', comment: '蝉不想说话', event: '不想说话', effect: { expression: -25 }, condition: null },
-  { id: 'feel_create', comment: '蝉手痒想创作', event: '手痒了', effect: { creativity: +15, expression: -10 }, condition: null },
-  { id: 'feel_tired', comment: '蝉觉得累了', event: '累了', effect: { energy: -15, mood: -5 }, condition: null },
-  { id: 'feel_energetic', comment: '蝉觉得精力充沛', event: '精力满满', effect: { energy: +15, mood: +5 }, condition: null },
-]
+// 上次发送给 LLM 的参数快照，用于追踪参数变化
+let lastSentParams: StateParams | null = null
+
+function assembleBuffer(p: StateParams, activity: string, recentEvents: string): StateBuffer {
+  return {
+    energy: getEnergyLabel(p),
+    mood: getMoodLabel(p),
+    playDrive: getPlayDriveLabel(p),
+    activity,
+    recentEvents,
+  }
+}
+
+function getBuffer(): StateBuffer {
+  return assembleBuffer({ ...params }, currentActivity, currentRecentEvents)
+}
+
+/** 获取参数变化 delta：{ current, previous }。previous 为 null 表示这是第一次发送 */
+function getParamsDelta(): { current: StateParams; previous: StateParams | null } {
+  tick()
+  return {
+    current: { ...params },
+    previous: lastSentParams ? { ...lastSentParams } : null,
+  }
+}
+
+/** getBuffer 的包装：先拍快照，返回 buffer + 更新 lastSentParams */
+function getBufferAndSnapshot(): StateBuffer {
+  const buffer = getBuffer()
+  lastSentParams = { ...params }
+  return buffer
+}
+
+/** 外部可调用：更新当前活动描述（S2 起由调用方维护） */
+function setActivity(text: string): void {
+  currentActivity = text
+}
+
+/** 外部可调用：更新最近事件摘要（S4-S5 起由事件引擎维护） */
+function setRecentEvents(text: string): void {
+  currentRecentEvents = text
+}
 
 // ============================================================================
 // localStorage 持久化
-//
-// 四个 key 分别存储参数、衰减规则、出向标签、入向标签。
-// 加载时如果 localStorage 为空则用默认值。
-// structuredClone 防止默认对象被运行时修改污染。
 // ============================================================================
 
 const STORAGE_KEY_PARAMS = 'airi-state-machine-params'
 const STORAGE_KEY_RULES = 'airi-state-machine-decay-rules'
-const STORAGE_KEY_OUTBOUND = 'airi-state-machine-outbound-labels'
-const STORAGE_KEY_INBOUND = 'airi-state-machine-inbound-labels'
 
 function clamp(v: number): number {
   return Math.max(0, Math.min(100, Math.round(v * 100) / 100))
@@ -182,9 +199,16 @@ function clamp(v: number): number {
 function loadParams(): StateParams {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_PARAMS)
-    if (raw) return JSON.parse(raw)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      return {
+        energy: typeof parsed.energy === 'number' ? parsed.energy : 80,
+        mood: typeof parsed.mood === 'number' ? parsed.mood : 60,
+        playDrive: typeof parsed.playDrive === 'number' ? parsed.playDrive : 50,
+      }
+    }
   } catch { /* ignore */ }
-  return { energy: 80, mood: 60, loneliness: 20, expression: 30, entertainment: 50, creativity: 40 }
+  return { energy: 80, mood: 60, playDrive: 50 }
 }
 
 function saveParams(p: StateParams): void {
@@ -203,38 +227,12 @@ function saveRules(r: DecayRule[]): void {
   try { localStorage.setItem(STORAGE_KEY_RULES, JSON.stringify(r)) } catch { /* ignore */ }
 }
 
-function loadOutbound(): OutboundLabel[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_OUTBOUND)
-    if (raw) return JSON.parse(raw)
-  } catch { /* ignore */ }
-  return DEFAULT_OUTBOUND_LABELS.map(l => ({ ...l }))
-}
-
-function saveOutbound(l: OutboundLabel[]): void {
-  try { localStorage.setItem(STORAGE_KEY_OUTBOUND, JSON.stringify(l)) } catch { /* ignore */ }
-}
-
-function loadInbound(): InboundLabel[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_INBOUND)
-    if (raw) return JSON.parse(raw)
-  } catch { /* ignore */ }
-  return DEFAULT_INBOUND_LABELS.map(l => ({ ...l }))
-}
-
-function saveInbound(l: InboundLabel[]): void {
-  try { localStorage.setItem(STORAGE_KEY_INBOUND, JSON.stringify(l)) } catch { /* ignore */ }
-}
-
 // ============================================================================
-// 运行时状态（懒加载：首次访问时才初始化，避免 import 时阻塞应用启动）
+// 运行时状态（懒加载）
 // ============================================================================
 
 let params: StateParams
 let decayRules: DecayRule[]
-let outboundLabels: OutboundLabel[]
-let inboundLabels: InboundLabel[]
 let lastTickAt = 0
 let initialized = false
 
@@ -243,47 +241,25 @@ function ensureInit(): void {
   try {
     params = loadParams()
     decayRules = loadRules()
-    outboundLabels = loadOutbound()
-    inboundLabels = loadInbound()
+    loadCustomFeels()
     lastTickAt = Date.now()
     initialized = true
-    console.log('[状态机] 初始化完成')
+    console.log('[状态机 V3] 初始化完成')
   } catch (err) {
-    console.error('[状态机] 初始化失败，使用默认值:', err)
-    // 降级：全部使用内存默认值，不读 localStorage
-    params = { energy: 80, mood: 60, loneliness: 20, expression: 30, entertainment: 50, creativity: 40 }
+    console.error('[状态机 V3] 初始化失败，使用默认值:', err)
+    params = { energy: 80, mood: 60, playDrive: 50 }
     decayRules = [...DEFAULT_DECAY_RULES]
-    outboundLabels = [...DEFAULT_OUTBOUND_LABELS]
-    inboundLabels = [...DEFAULT_INBOUND_LABELS]
     lastTickAt = Date.now()
     initialized = true
   }
 }
 
 // ============================================================================
-// 条件求值
+// Tick：时间推进
 //
-// condition 是 JS 表达式字符串（如 "p.mood < 30"），编译为函数执行。
-// 存字符串而非函数是为了 JSON 导出/导入。
-// 信任来源：条件字符串只来自本地 JSON 或代码默认值，不存在注入风险。
-// ============================================================================
-
-function evalCondition(condition: string | null, p: StateParams): boolean {
-  if (!condition) return true  // null = 无条件门，始终通过
-  try {
-    // eslint-disable-next-line no-new-func
-    return new Function('p', `return ${condition}`)(p) as boolean
-  } catch {
-    console.error(`[状态机] 条件表达式无效: ${condition}`)
-    return false
-  }
-}
-
-// ============================================================================
-// Tick：时间推进，执行衰减
-//
-// 不传 seconds = 自动计算距上次 tick 的真实时间差。
-// 上限 3600 秒（1 小时）：防止长时间不运行后一次跳跃太大。
+// - 精力：由当前活动决定速率（发呆 +0.033%/s，默认 -0.02%/s）
+// - 玩欲：橡皮筋回归 50%，力度分三个区间
+// - 心情：无自动变化
 // ============================================================================
 
 function tick(seconds?: number): StateParams {
@@ -295,80 +271,105 @@ function tick(seconds?: number): StateParams {
   }
   const s = Math.min(seconds!, 3600)
 
-  for (const rule of decayRules) {
-    if (!rule.enabled) continue
-    params[rule.param] = clamp(params[rule.param] + rule.perSecond * s)
+  // 同步活动：从 ActivityLog 读取当前活动
+  const active = activityLog.getCurrent()
+  currentActivity = active ? active.what : ''
+
+  // 精力：由当前活动决定速率
+  params.energy = clamp(params.energy + activityLog.getEnergyRate() * s)
+
+  // 玩欲：橡皮筋回归——目标值由当前活动决定（发呆 50%，看视频 30%）
+  const applyRubberBand = (pd: number, sec: number): number => {
+    const target = activityLog.getRubberBandTarget()
+    const dir = pd < target ? 1 : -1
+    let rate: number
+    if (pd < 10 || pd > 90) rate = RUBBER_BAND.strong
+    else if (pd < 20 || pd > 80) rate = RUBBER_BAND.medium
+    else rate = RUBBER_BAND.weak
+    const delta = rate * sec * dir
+    // 不越过目标值
+    if (dir > 0) return Math.min(pd + delta, target)
+    else return Math.max(pd + delta, target)
   }
+  params.playDrive = clamp(applyRubberBand(params.playDrive, s))
 
   saveParams(params)
   return { ...params }
 }
 
 // ============================================================================
-// 出向：参数 → 命中标签
+// feel：蝉通过 builtIn_feel 工具表达感受
 //
-// 遍历出向标签库，条件匹配则命中。
-// 按优先级降序排列，同名标签去重（保留高优先级）。
-// 自动 tick 保证读取的是最新状态。
+// 预置标签匹配 → 改参数。未匹配 → 自动创建新标签，默认 mood -3。
+// V3 中心情是唯一的主观参数，精力/玩欲由代码管。
 // ============================================================================
 
-function getOutboundLabels(): LabelMatch[] {
-  tick()
-  const matches: LabelMatch[] = []
-  for (const label of outboundLabels) {
-    if (evalCondition(label.condition, params)) {
-      matches.push({ tag: label.tag, priority: label.priority })
-    }
-  }
-  matches.sort((a, b) => b.priority - a.priority)
-  const seen = new Set<string>()
-  return matches.filter(m => {
-    if (seen.has(m.tag)) return false
-    seen.add(m.tag)
-    return true
-  })
+const PREDEFINED_FEEL_EFFECTS: Record<string, Partial<StateParams>> = {
+  '开心': { mood: +20 },
+  '低落': { mood: -15 },
+  '闷': { mood: -10 },
+  '想说话了': { mood: +5 },
+  '不想说话': { mood: -5 },
+  '手痒了': { playDrive: -10 },    // 想创作方向
+  '累了': { energy: -15, mood: -5 },
+  '精力满满': { energy: +15, mood: +5 },
 }
 
-// ============================================================================
-// 叙事拼装：标签列表 → 蝉收到的句子
-//
-// 核心约束：数字永不进入 prompt。蝉只看到拼装后的句子。
-// 只取前 3 个最高优先级的标签，避免叙事过长。
-// opener/closer 有随机变体，让每次心跳不完全一样。
-// ============================================================================
+// 自定义标签持久化（只存事件名→effect，格式兼容旧版 InboundLabel 的子集）
+interface FeelEntry {
+  id: string
+  event: string
+  effect: Partial<StateParams>
+}
+const STORAGE_KEY_CUSTOM_FEELS = 'airi-state-machine-custom-feels'
 
-function composeNarrative(labels: LabelMatch[]): string {
-  if (labels.length === 0) return '一切如常。'
+let customFeels: FeelEntry[] = []
 
-  const highPriority = labels.slice(0, 3).map(l => l.tag)
-
-  let body = highPriority.join('。')
-  if (body.length > 0 && !body.endsWith('。')) body += '。'
-
-  // 纯状态描述，不加"心跳"标记——格式由调用方（心跳系统）决定
-  return body
+function loadCustomFeels(): void {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_CUSTOM_FEELS)
+    if (raw) customFeels = JSON.parse(raw)
+  } catch { customFeels = [] }
 }
 
-// ============================================================================
-// 入向：事件 → 参数变更
-//
-// 按事件名匹配入向标签库。找到第一个匹配即停止（非批量）。
-// 如果传了 condition 则还需通过条件门。
-// 返回 { changed, params } 供调用方判断是否命中。
-// ============================================================================
+function saveCustomFeels(): void {
+  try { localStorage.setItem(STORAGE_KEY_CUSTOM_FEELS, JSON.stringify(customFeels)) } catch { /* ignore */ }
+}
 
-function applyInbound(eventName: string): { changed: boolean; params: StateParams } {
-  for (const label of inboundLabels) {
-    if (label.event === eventName && evalCondition(label.condition, params)) {
-      for (const [key, delta] of Object.entries(label.effect)) {
-        const k = key as keyof StateParams
-        params[k] = clamp(params[k] + (delta as number))
-      }
-      saveParams(params)
-      return { changed: true, params: { ...params } }
+function findFeelEffect(tag: string): Partial<StateParams> | null {
+  // 先查预置
+  if (PREDEFINED_FEEL_EFFECTS[tag]) return PREDEFINED_FEEL_EFFECTS[tag]
+  // 再查自定义
+  const entry = customFeels.find(e => e.event === tag)
+  if (entry) return entry.effect
+  return null
+}
+
+function feel(tag: string): { changed: boolean; params: StateParams } {
+  ensureInit()
+  const effect = findFeelEffect(tag)
+  if (effect) {
+    for (const [key, delta] of Object.entries(effect)) {
+      const k = key as keyof StateParams
+      params[k] = clamp(params[k] + (delta as number))
     }
+    saveParams(params)
+    console.log(`[状态机 V3] 蝉 feel → "${tag}" → 参数已更新`)
+    return { changed: true, params: { ...params } }
   }
-  return { changed: false, params: { ...params } }
+
+  // 自定义标签：自动创建，默认 mood -3
+  const newEntry: FeelEntry = {
+    id: nanoid(),
+    event: tag,
+    effect: { mood: -3 },
+  }
+  customFeels.push(newEntry)
+  saveCustomFeels()
+  params.mood = clamp(params.mood - 3)
+  saveParams(params)
+  console.log(`[状态机 V3] 蝉 feel → "${tag}" (新标签已创建) → mood -3`)
+  return { changed: true, params: { ...params } }
 }
 
 // ============================================================================
@@ -397,7 +398,7 @@ function rulesImport(json: string): boolean {
     saveRules(decayRules)
     return true
   } catch (err) {
-    console.error('[状态机] 导入衰减规则失败:', err)
+    console.error('[状态机 V3] 导入衰减规则失败:', err)
     return false
   }
 }
@@ -405,50 +406,6 @@ function rulesImport(json: string): boolean {
 function rulesReset(): void {
   decayRules = DEFAULT_DECAY_RULES.map(r => ({ ...r }))
   saveRules(decayRules)
-}
-
-// ============================================================================
-// 导出/导入：标签库
-//
-// 导出格式 { exportedAt, outbound, inbound }。
-// 每条标签带 comment 方便人类阅读和编辑。
-// ============================================================================
-
-interface LabelExport {
-  exportedAt: string
-  outbound: OutboundLabel[]
-  inbound: InboundLabel[]
-}
-
-function labelsExport(): string {
-  const exp: LabelExport = {
-    exportedAt: new Date().toISOString(),
-    outbound: outboundLabels,
-    inbound: inboundLabels,
-  }
-  return JSON.stringify(exp, null, 2)
-}
-
-function labelsImport(json: string): boolean {
-  try {
-    const parsed = JSON.parse(json) as LabelExport
-    if (!parsed.outbound || !parsed.inbound) throw new Error('Missing outbound/inbound')
-    outboundLabels = parsed.outbound
-    inboundLabels = parsed.inbound
-    saveOutbound(outboundLabels)
-    saveInbound(inboundLabels)
-    return true
-  } catch (err) {
-    console.error('[状态机] 导入标签库失败:', err)
-    return false
-  }
-}
-
-function labelsReset(): void {
-  outboundLabels = structuredClone(DEFAULT_OUTBOUND_LABELS)
-  inboundLabels = DEFAULT_INBOUND_LABELS.map(l => ({ ...l }))
-  saveOutbound(outboundLabels)
-  saveInbound(inboundLabels)
 }
 
 // ============================================================================
@@ -462,41 +419,33 @@ function padBar(value: number, width = 20): string {
 
 function view(): void {
   tick()
+  const b = getBuffer()
   console.log(`
 ╔══════════════════════════════════════╗
-║         🦗 蝉的内在状态机            ║
+║       🦗 蝉的内在状态机 V3          ║
 ╠══════════════════════════════════════╣
-║ 精力:   ${padBar(params.energy)} ${String(params.energy).padStart(5)}% ║
-║ 心情:   ${padBar(params.mood)} ${String(params.mood).padStart(5)}% ║
-║ 孤独:   ${padBar(params.loneliness)} ${String(params.loneliness).padStart(5)}% ║
-║ 表达欲: ${padBar(params.expression)} ${String(params.expression).padStart(5)}% ║
-║ 娱乐:   ${padBar(params.entertainment)} ${String(params.entertainment).padStart(5)}% ║
-║ 创作欲: ${padBar(params.creativity)} ${String(params.creativity).padStart(5)}% ║
+║ 精力: ${padBar(params.energy)} ${String(params.energy).padStart(5)}% ║
+║ 心情: ${padBar(params.mood)} ${String(params.mood).padStart(5)}% ║
+║ 玩欲: ${padBar(params.playDrive)} ${String(params.playDrive).padStart(5)}% ║
 ╠══════════════════════════════════════╣
-║ 出向标签: ${String(getOutboundLabels().length).padStart(2)} 条命中  / 共 ${String(outboundLabels.length).padStart(2)} 条
-║ 入向标签: ${String(inboundLabels.length).padStart(2)} 条
-║ 衰减规则: ${String(decayRules.filter(r => r.enabled).length).padStart(2)} 条启用 / 共 ${String(decayRules.length).padStart(2)} 条
+║ [正在] ${b.activity || '(无)'}
+║ [刚刚] ${b.recentEvents || '(无)'}
+╠══════════════════════════════════════╣
+║ 标签: 精力${b.energy.state ? '✓' : '✗'} 心情${b.mood.state ? '✓' : '✗'} 玩欲${b.playDrive.state ? '✓' : '✗'}
+║ 衰减: ${String(decayRules.filter(r => r.enabled).length)} 条启用 / 共 ${String(decayRules.length)} 条
 ╚══════════════════════════════════════╝
 `)
 }
 
-function labelsOut(): void {
-  console.table(outboundLabels.map(l => ({
-    id: l.id,
-    tag: l.tag,
-    condition: l.condition,
-    comment: l.comment,
-  })))
-}
-
-function labelsIn(): void {
-  console.table(inboundLabels.map(l => ({
-    id: l.id,
-    event: l.event,
-    effect: JSON.stringify(l.effect),
-    condition: l.condition || '无',
-    comment: l.comment,
-  })))
+/** 调试：查看每条标签的完整输出 */
+function debugLabels(): void {
+  tick()
+  const b = getBuffer()
+  console.group('🦗 独立参数标签')
+  console.log('[精力]', b.energy)
+  console.log('[心情]', b.mood)
+  console.log('[玩欲]', b.playDrive)
+  console.groupEnd()
 }
 
 function rules(): void {
@@ -510,39 +459,6 @@ function rules(): void {
 }
 
 // ============================================================================
-// feel：蝉通过 builtIn_feel 工具选标签的代码入口
-//
-// 先尝试匹配已有入向标签。匹配不上 → 蝉用了自定义描述 → 自动创建新标签。
-// 新标签默认映射 mood(-5) + expression(+5)，即"蝉表达了某种微妙感受"。
-// 创建后立即可用，持久化到 localStorage。
-// ============================================================================
-
-function feel(tag: string): { changed: boolean; params: StateParams; narrative: string } {
-  const result = applyInbound(tag)
-  const labels = getOutboundLabels()
-  const narrative = composeNarrative(labels)
-  if (result.changed) {
-    console.log(`[状态机] 蝉 feel → "${tag}" → 参数已更新`)
-    console.log(`[状态机] 叙事: ${narrative}`)
-  } else {
-    // 自定义标签：未匹配任何已有入向标签，自动创建
-    const newLabel: InboundLabel = {
-      id: nanoid(),
-      comment: `蝉自创: ${tag}`,
-      event: tag,
-      effect: { mood: -5, expression: +5 },
-      condition: null,
-    }
-    inboundLabels.push(newLabel)
-    saveInbound(inboundLabels)
-    const result2 = applyInbound(tag)
-    console.log(`[状态机] 蝉 feel → "${tag}" (新标签已创建) → 参数已更新`)
-    return { changed: true, params: result2.params, narrative }
-  }
-  return { changed: result.changed, params: result.params, narrative }
-}
-
-// ============================================================================
 // 公开 API（挂 window.stateMachine）
 // ============================================================================
 
@@ -550,29 +466,26 @@ export const stateMachine = {
   /** 获取当前参数（自动 tick） */
   getParams: () => { tick(); return { ...params } },
 
-  /** 推进衰减 N 秒，不传则自动计算距上次 tick 的时间差 */
+  /** 推进时间 N 秒，不传则自动计算距上次 tick 的时间差 */
   tick,
 
   /** 手动设置某个参数值（0-100），控制台调试用 */
   set: (name: keyof StateParams, value: number) => { ensureInit(); return setParam(name, value) },
 
-  /** 模拟蝉调用 feel：选标签 → 入向查表 → 改参数。自定义标签自动创建 */
+  /** 蝉通过 feel 工具表达感受，改心情（也可影响精力/玩欲） */
   feel: (tag: string) => { ensureInit(); return feel(tag) },
 
-  /** 系统事件触发入向标签（如 '球说话'、'写日记'、'心跳'） */
-  applyEvent: (eventName: string) => {
-    tick()
-    return applyInbound(eventName)
-  },
+  /** V3 核心：获取当前状态缓冲区（同时记录快照用于下次 delta 比较） */
+  getBuffer: () => { tick(); return getBufferAndSnapshot() },
 
-  /** 获取当前命中的出向标签列表 */
-  getOutboundLabels,
+  /** 获取参数变化 delta：{ current, previous }，previous 为 null 表示首次 */
+  getParamsDelta: () => { ensureInit(); return getParamsDelta() },
 
-  /** 获取当前状态的叙事拼装文本（= 心跳完整脉搏的内容） */
-  getNarrative: () => {
-    const labels = getOutboundLabels()
-    return composeNarrative(labels)
-  },
+  /** 更新当前活动描述（[正在]） */
+  setActivity: (text: string) => { ensureInit(); setActivity(text) },
+
+  /** 更新最近事件摘要（[刚刚]） */
+  setRecentEvents: (text: string) => { ensureInit(); setRecentEvents(text) },
 
   // 衰减规则
   rules: () => { ensureInit(); rules() },
@@ -580,19 +493,11 @@ export const stateMachine = {
   rulesImport: (json: string) => { ensureInit(); return rulesImport(json) },
   rulesReset: () => { ensureInit(); rulesReset() },
 
-  // 标签库
-  labelsOut: () => { ensureInit(); labelsOut() },
-  labelsIn: () => { ensureInit(); labelsIn() },
-  labelsExport: () => { ensureInit(); return labelsExport() },
-  labelsImport: (json: string) => { ensureInit(); return labelsImport(json) },
-  labelsReset: () => { ensureInit(); labelsReset() },
-
   // 可视化
   view: () => { ensureInit(); view() },
+  _debugLabels: () => { ensureInit(); debugLabels() },
 
-  // 内部引用（供 feel 工具读取）
-  getOutboundLabelsRaw: () => outboundLabels,
-  getInboundLabelsRaw: () => inboundLabels,
+  // 内部引用
   getDecayRules: () => decayRules,
 }
 

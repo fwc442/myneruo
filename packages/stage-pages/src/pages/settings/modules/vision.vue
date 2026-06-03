@@ -265,6 +265,31 @@ function formatRelativeTime(timestamp: number | null) {
             expanded-class="mb-12"
             @update:custom-value="updateCustomModelName"
           />
+
+          <div :class="['mt-4', 'rounded-lg', 'border', 'border-dashed', 'border-neutral-300', 'p-3', 'dark:border-neutral-700']">
+            <div :class="['flex', 'items-center', 'gap-2', 'mb-2']">
+              <div :class="['i-solar:pen-line-duotone', 'text-neutral-400']" />
+              <span :class="['text-sm', 'text-neutral-500']">或者手动输入视觉模型名（不在列表中的模型）</span>
+            </div>
+            <input
+              :value="activeModel"
+              type="text"
+              :class="[
+                'w-full',
+                'rounded',
+                'border',
+                'border-neutral-300',
+                'bg-white',
+                'px-3',
+                'py-2',
+                'text-sm',
+                'dark:border-neutral-700',
+                'dark:bg-neutral-900',
+              ]"
+              placeholder="输入模型名，如 glm-4.5v、qwen2.5-vl:7b、gpt-4o..."
+              @input="(e: Event) => { activeModel = (e.target as HTMLInputElement).value }"
+            >
+          </div>
         </template>
       </div>
     </div>

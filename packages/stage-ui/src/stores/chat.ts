@@ -24,6 +24,10 @@ import { useChatStreamStore } from './chat/stream-store'
 import { useContextObservabilityStore } from './devtools/context-observability'
 import { useLLM } from './llm'
 import { useConsciousnessStore } from './modules/consciousness'
+import { activityLog } from '../database/repos/activity.repo'
+import { eventSynthesis } from '../database/repos/event-synthesis.repo'
+import { heartbeat } from '../database/repos/heartbeat.repo'
+import { memoryRepo } from '../database/repos/memory.repo'
 
 function cloneStreamingMessage(message: StreamingAssistantMessage): StreamingAssistantMessage {
   try {
@@ -454,6 +458,26 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
         toolCalls: sessionMessagesForSend.filter(msg => msg.role === 'tool') as ToolMessage[],
       }, streamingMessageContext)
 
+      // 心跳无输入保活：蝉输出完毕，复原定时器
+      heartbeat._scheduleNoInputTimer()
+
+      // 中期记忆提取：fire-and-forget，不阻塞用户
+      if (fullText.trim()) {
+        const chatConfig = options.chatProvider.chat(options.model) as unknown as { baseURL?: string; apiKey?: string }
+        const summarizeConfig = {
+          baseURL: chatConfig.baseURL || '',
+          apiKey: chatConfig.apiKey || '',
+          model: options.model,
+        }
+        // 同步 LLM 配置给活动总结用
+        activityLog.setSummarizeConfig(summarizeConfig)
+        memoryRepo.extractAndStore(
+          sendingMessage,
+          fullText,
+          summarizeConfig,
+        ).catch(err => console.warn('[中期记忆] 后台提取失败:', err))
+      }
+
       if (isForegroundSession()) {
         streamingMessage.value = { role: 'assistant', content: '', slices: [], tool_results: [] }
       }
@@ -475,9 +499,17 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
     sendingMessage: string,
     options: SendOptions,
     targetSessionId?: string,
+    source: 'user' | 'heartbeat' | 'agent' = 'user',
   ) {
     const sessionId = targetSessionId || activeSessionId.value
     const generation = chatSession.getSessionGeneration(sessionId)
+
+    // P2.1：source 参数替代了旧的 window.__heartbeatTriggered hack。
+    // 仅人输入更新计时和事件计数器；心跳和 agent 消息不计入。
+    if (source === 'user') {
+      heartbeat._noteHumanInput()
+      eventSynthesis.recordHumanInput()
+    }
 
     return new Promise<void>((resolve, reject) => {
       sendQueue.enqueue({
