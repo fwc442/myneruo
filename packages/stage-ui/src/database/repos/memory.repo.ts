@@ -18,7 +18,9 @@
  *   window.memoryRepo.view()        查看所有活跃记忆
  *   window.memoryRepo.stats()       统计
  *   window.memoryRepo.invalidate(id) 废弃某一条（id 前 8 位即可）
- *   window.memoryRepo.consolidate() 手动触发合并整理（需先有消息往来，LLM 配置可用）
+ *   window.memoryRepo.consolidate() 手动整理（合并/择一/删除，需先有消息往来）
+ *   window.memoryRepo.previewPurge() 预览待物理删除的 superseded 条目
+ *   window.memoryRepo.purgeSuperseded() 物理删除所有 superseded 条目
  *   window.memoryRepo.clearAll()    清空
  */
 
@@ -99,16 +101,74 @@ async function getActive(): Promise<MemoryItem[]> {
     .sort((a, b) => b.updated_at - a.updated_at)
 }
 
-async function getTop(k = 6): Promise<MemoryItem[]> {
+function extractNgrams(text: string): Set<string> {
+  const ngrams = new Set<string>()
+  for (let len = 2; len <= 4; len++) {
+    for (let i = 0; i <= text.length - len; i++) {
+      ngrams.add(text.slice(i, i + len))
+    }
+  }
+  return ngrams
+}
+
+/** 计算 context 与记忆的语义相关性。双向 n-gram 匹配 + 自缩放阈值 */
+function calcRelevance(context: string, memory: MemoryItem): number {
+  const memText = (memory.summary + ' ' + memory.content).toLowerCase()
+  const ctx = context.toLowerCase()
+
+  // 方向 1：context → 记忆全文。每个 context n-gram 是否出现在记忆中
+  const ctxNgrams = extractNgrams(ctx)
+  let hits1 = 0
+  for (const ng of ctxNgrams) {
+    if (memText.includes(ng)) hits1++
+  }
+  const score1 = ctxNgrams.size > 0 ? hits1 / Math.max(ctxNgrams.size * 0.6, 4) : 0
+
+  // 方向 2：记忆摘要 → context。摘要更聚焦，反向匹配降低短消息劣势
+  const memSummary = memory.summary.toLowerCase()
+  const memNgrams = extractNgrams(memSummary)
+  let hits2 = 0
+  for (const ng of memNgrams) {
+    if (ctx.includes(ng)) hits2++
+  }
+  const score2 = memNgrams.size > 0 ? hits2 / Math.max(memNgrams.size * 0.6, 4) : 0
+
+  return Math.min(1, (score1 + score2) / 2)
+}
+
+async function getTop(k = 6, context?: string, debug = false): Promise<MemoryItem[]> {
   const active = await getActive()
-  // 按 importance + 时间加权排序
   const now = Date.now()
   const scored = active.map(m => {
     const hoursSinceUpdate = (now - m.updated_at) / 3600000
     const recency = Math.max(0, 1 - hoursSinceUpdate / 336) // 两周内衰减到 0
-    return { item: m, score: m.importance * 2 + recency }
+    const relevance = context ? calcRelevance(context, m) : 0
+    const impScore = m.importance * 1.5
+    const relScore = relevance * 3
+    return { item: m, importance: m.importance, recency, relevance, impScore, relScore, score: impScore + recency + relScore }
   })
   scored.sort((a, b) => b.score - a.score)
+
+  if (debug) {
+    const ctxPreview = context ? (context.length > 80 ? context.slice(0, 80) + '...' : context) : '(none)'
+    console.group(`%c🔍 getTop 评分明细 (context: "${ctxPreview}")`, 'color: #f0c060')
+    console.table(scored.map((s, i) => ({
+      '#': i + 1,
+      id: s.item.id.slice(0, 8),
+      type: s.item.memory_type,
+      summary: s.item.summary.length > 40 ? s.item.summary.slice(0, 40) + '...' : s.item.summary,
+      imp: s.importance.toFixed(2),
+      'imp*1.5': s.impScore.toFixed(2),
+      rec: s.recency.toFixed(2),
+      rel: s.relevance.toFixed(2),
+      'rel*3': s.relScore.toFixed(2),
+      total: s.score.toFixed(2),
+      selected: i < k ? '⬤' : '',
+    })))
+    console.log(`入选 top ${k}:`, scored.slice(0, k).map(s => `[${s.item.memory_type}] ${s.item.summary.slice(0, 30)}`).join(', '))
+    console.groupEnd()
+  }
+
   return scored.slice(0, k).map(s => s.item)
 }
 
@@ -323,20 +383,9 @@ async function extractAndStore(
   config: ExtractionConfig,
 ): Promise<number> {
   try {
-    // 保存 LLM 配置供手动 consolidate 使用
     lastLLMConfig = config
-
     const items = await extractFromChat(userMessage, assistantMessage, config)
-    if (items.length === 0) return 0
-    const count = await upsert(items)
-    if (count > 0) {
-      console.log(`[中期记忆] 提取了 ${count} 条新记忆 (共 ${items.length} 条候选)`)
-      for (const item of items) {
-        console.log(`  [${item.memory_type}] ${item.summary}`)
-      }
-    }
-
-    return count
+    return await storeItems(items)
   }
   catch (err) {
     console.error('[中期记忆] 提取失败:', err)
@@ -344,37 +393,135 @@ async function extractAndStore(
   }
 }
 
+/** 批量提取：攒 N 轮对话一起发给 LLM。fire-and-forget。 */
+async function extractAndStoreBatch(
+  rounds: { userMessage: string; assistantMessage: string }[],
+  config: ExtractionConfig,
+): Promise<number> {
+  const valid = rounds.filter(r => r.userMessage.trim() && r.assistantMessage.trim())
+  if (valid.length === 0) return 0
+
+  // 单轮直接走原逻辑
+  if (valid.length === 1) {
+    return extractAndStore(valid[0].userMessage, valid[0].assistantMessage, config)
+  }
+
+  try {
+    lastLLMConfig = config
+
+    // 格式化多轮对话
+    const batchInput = valid
+      .map((r, i) => `第${i + 1}轮\n用户消息:\n${r.userMessage}\n\n蝉的回复:\n${r.assistantMessage}`)
+      .join('\n\n---\n\n')
+
+    const result = await generateText({
+      baseURL: config.baseURL,
+      apiKey: config.apiKey,
+      model: config.model,
+      messages: [
+        { role: 'system', content: EXTRACTION_PROMPT },
+        { role: 'user', content: batchInput },
+      ],
+      temperature: 0.1,
+    })
+
+    let content = result.text || '[]'
+    const jsonMatch = content.match(/```(?:json)?\s*([\s\S]*?)```/)
+    if (jsonMatch) content = jsonMatch[1]
+    else content = content.replace(/```/g, '').trim()
+
+    const data = JSON.parse(content)
+    if (!Array.isArray(data)) return 0
+
+    const cleaned: Omit<MemoryItem, 'id' | 'created_at' | 'updated_at' | 'status'>[] = []
+    for (const item of data) {
+      if (!item || typeof item !== 'object') continue
+      const memory_type = (item.memory_type || '').toString().trim().toLowerCase()
+      const summary = (item.summary || '').toString().trim()
+      const content = (item.content || '').toString().trim()
+      const importance = parseFloat(item.importance) || 0.5
+      if (!VALID_TYPES.has(memory_type) || !summary || !content) continue
+      cleaned.push({
+        memory_type: memory_type as MemoryType,
+        summary,
+        content,
+        importance: Math.max(0, Math.min(1, importance)),
+      })
+    }
+
+    return await storeItems(cleaned)
+  }
+  catch (err) {
+    console.warn('[中期记忆] 批量提取失败，使用后备规则:', err)
+    // 后备：每轮单独走 fallback 逻辑
+    let total = 0
+    for (const r of valid) {
+      const items = await extractFromChat(r.userMessage, r.assistantMessage, config)
+      total += await storeItems(items)
+    }
+    return total
+  }
+}
+
+async function storeItems(items: Omit<MemoryItem, 'id' | 'created_at' | 'updated_at' | 'status'>[]): Promise<number> {
+  if (items.length === 0) return 0
+  const count = await upsert(items)
+  if (count > 0) {
+    console.log(`[中期记忆] 提取了 ${count} 条新记忆 (共 ${items.length} 条候选)`)
+    for (const item of items) {
+      console.log(`  [${item.memory_type}] ${item.summary}`)
+    }
+  }
+  return count
+}
+
 // ============================================================================
-// 记忆合并（Consolidation）
+// 记忆整理（Consolidation）—— 合并 / 择一保留 / 删除
 //
-// 心跳持续运行 → 记忆不断提取 → 同类记忆碎片化（如数十条关于同一话题）。
-// consolidate 把同类型的相似记忆压成几条精炼版本——不是删除，是整理。
+// 手动调用（控制台 `window.memoryRepo.consolidate()`），不挂心跳。
+// 按类型分组，>= MIN_GROUP_SIZE 的组送给 LLM，LLM 对每组可以做三件事：
 //
-// 流程：
-//   1. 按类型分组
-//   2. 类型条目 > MIN_GROUP_SIZE → 送给 LLM 识别可合并的簇
-//   3. 每个簇 → 1-3 条合并记忆
-//   4. 旧条目标记 superseded，合并后的新条目写入
+//   1. 合并 — 多条同义 → 1-3 条新条目，旧条目标记 superseded
+//   2. 择一保留 — 多条相似 → 保留最有代表性的那条，其余标记 superseded
+//   3. 删除 — 过时/无长期价值的条目 → 标记 superseded，不产生新条目
+//
+//   supersede_ids 有值、merged 有值 → 合并
+//   supersede_ids 有值、merged 为空 → 择一保留或删除（保留的不出现在 supersede_ids 里）
+//
+//   调用 `purgeSuperseded()` 物理清理已标记条目。
 // ============================================================================
 
 const MIN_GROUP_SIZE = 5 // 某类型条目少于此数不合并
 
 let lastLLMConfig: ExtractionConfig | null = null
 
-const CONSOLIDATION_PROMPT = `你是一个记忆整理器。用户给了你某一类型的所有记忆条目，你需要找出其中"本质上在说同一件事"的条目组，把每组合并成 1-3 条精炼记忆。
+const CONSOLIDATION_PROMPT = `你是一个记忆整理器。用户给了你某一类型的所有记忆条目，你需要找出需要处理的条目组。对每组你可以做三件事之一：
 
-规则：
-- 只有真正说同一件事的才合并。不同话题、不同事实不要强行合并。
-- 合并后的记忆要保留所有独特信息——不能丢细节。
-- 每条合并记忆的 summary 是对内容的一句话概括，content 是完整描述。
-- importance 取被合并条目中最高的那个。
-- 如果一个条目和任何其他条目都不重复，就不要动它。
-- 如果没有任何可合并的，返回 []。
+合并 — 多条在说同一件事，合并成 1-3 条精炼记忆。merged 数组有内容，supersede_ids 列出被替换的旧条目。
+择一保留 — 多条相似但不必融合，保留最有代表性的那条不动，其余放进 supersede_ids。merged 为空数组。
+删除 — 条目过时、无长期价值、不会再被引用，直接放进 supersede_ids。merged 为空数组。
 
-返回 JSON 数组（不要 markdown 代码块包裹，直接返回裸 JSON）：
+判定标准：
+- 旧事实被新条目完全覆盖（如"在看第3集"→"在看第5集"）→ 删除旧的
+- 一次性的琐碎闲聊内容，不会再次被提及 → 删除
+- 已完成且无存档价值的待办 → 删除
+- 多条本质上说同一件事 → 合并或择一保留
+- 不同话题、不同事实 → 不要强行放在同一组
+
+合并规则：
+- 保留所有独特信息，不能丢细节
+- summary 一句话（不超过 40 字），content 完整描述（不超过 150 字）
+- 原始条目 content 超 150 字且含多个独立事实 → 拆分为多条
+- importance 取被处理条目中最高的
+
+不动规则：
+- 和任何其他条目都不重复的，不要动它
+- 没有任何需要处理的，返回 []
+
+返回 JSON 数组（不要 markdown 代码块，直接返回裸 JSON）：
 
 [{
-  "supersede_ids": ["要被替换的原始 id 列表"],
+  "supersede_ids": ["要标记为废弃的原始 id 列表"],
   "merged": [
     {"memory_type": "类型", "summary": "一句话", "content": "完整描述", "importance": 0.8}
   ]
@@ -444,51 +591,56 @@ async function consolidate(config?: ExtractionConfig): Promise<number> {
         continue
       }
 
-      // 应用合并结果
+      // 应用整理结果
       let mergedCount = 0
+      let deletedCount = 0
       const all = await readAll()
       const now = Date.now()
 
       for (const cg of result) {
-        if (!cg.supersede_ids?.length || !cg.merged?.length) continue
+        if (!cg.supersede_ids?.length) continue
 
-        // 标记原始条目为 superseded（importance > 0.5 的受保护，不准删）
+        // 标记原始条目为 superseded
         const supersedeSet = new Set(cg.supersede_ids)
         for (const m of all) {
           if (supersedeSet.has(m.id) && m.status === 'active') {
-            if (m.importance > 0.5) {
-              console.log(`[中期记忆] 保护: "${m.summary}" importance=${m.importance.toFixed(2)} > 0.5，拒绝 supersede，保留 active`)
-              continue
-            }
             m.status = 'superseded'
             m.updated_at = now
           }
         }
 
-        // 写入合并后的条目
-        for (const item of cg.merged) {
-          if (!VALID_TYPES.has(item.memory_type) || !item.summary || !item.content) continue
-          all.push({
-            id: nanoid(),
-            memory_type: item.memory_type as MemoryType,
-            summary: item.summary,
-            content: item.content,
-            importance: Math.max(0, Math.min(1, item.importance || 0.5)),
-            status: 'active',
-            created_at: now,
-            updated_at: now,
-          })
-          mergedCount++
+        // 有 merged → 合并模式，写入新条目；无 merged → 择一保留或纯删除
+        if (cg.merged?.length) {
+          for (const item of cg.merged) {
+            if (!VALID_TYPES.has(item.memory_type) || !item.summary || !item.content) continue
+            all.push({
+              id: nanoid(),
+              memory_type: item.memory_type as MemoryType,
+              summary: item.summary,
+              content: item.content,
+              importance: Math.max(0, Math.min(1, item.importance || 0.5)),
+              status: 'active',
+              created_at: now,
+              updated_at: now,
+            })
+            mergedCount++
+          }
+        }
+        else {
+          deletedCount += cg.supersede_ids.length
         }
       }
 
-      if (mergedCount > 0) {
+      if (mergedCount > 0 || deletedCount > 0) {
         await writeAll(all)
-        totalSuperseded += result.reduce((sum, cg) => sum + cg.supersede_ids.length, 0)
-        console.log(`[中期记忆] 类型"${type}"合并完成: ${totalSuperseded} 条 → ${mergedCount} 条`)
+        totalSuperseded += result.reduce((sum, cg) => sum + (cg.supersede_ids?.length || 0), 0)
+        const parts: string[] = []
+        if (mergedCount > 0) parts.push(`${mergedCount} 条合并`)
+        if (deletedCount > 0) parts.push(`${deletedCount} 条删除/择一`)
+        console.log(`[中期记忆] 类型"${type}"整理完成: ${parts.join('，')}`)
       }
       else {
-        console.log(`[中期记忆] 类型"${type}"无可合并的条目`)
+        console.log(`[中期记忆] 类型"${type}"无需整理`)
       }
     }
 
@@ -504,77 +656,42 @@ async function consolidate(config?: ExtractionConfig): Promise<number> {
   }
 }
 
-// ============================================================================
-// 遗忘（Prune）
-//
-// 清理长期未被引用的低重要性记忆。手动触发——不挂完整脉搏。
-// 先用 prunePreview() 预览会被清理的条目，确认后再 prune()。
-//
-// 两档阈值：
-//   importance < 0.2 且 3 天未更新 → superseded
-//   importance < 0.35 且 7 天未更新 → superseded
-//
-// importance >= 0.35 的条目永远不会被 prune 清理。
-// ============================================================================
-
-async function prunePreview(): Promise<MemoryItem[]> {
+/** 预览将被 purgeSuperseded 物理删除的条目。console.table 输出。 */
+async function previewPurge(): Promise<MemoryItem[]> {
   const all = await readAll()
-  const now = Date.now()
-  const candidates: MemoryItem[] = []
+  const superseded = all.filter(m => m.status === 'superseded')
 
-  for (const m of all) {
-    if (m.status !== 'active') continue
-    const daysSinceUpdate = (now - m.updated_at) / (1000 * 60 * 60 * 24)
-
-    if (m.importance < 0.2 && daysSinceUpdate > 3) {
-      candidates.push(m)
-    }
-    else if (m.importance < 0.35 && daysSinceUpdate > 7) {
-      candidates.push(m)
-    }
-  }
-
-  if (candidates.length === 0) {
-    console.log('[中期记忆] prune 预览: 没有候选条目')
+  if (superseded.length === 0) {
+    console.log('[中期记忆] 没有待清理的 superseded 条目')
   }
   else {
-    console.group(`[中期记忆] prune 预览: ${candidates.length} 条候选`)
-    console.table(candidates.map(m => ({
+    console.group(`[中期记忆] 待清理: ${superseded.length} 条 superseded`)
+    console.table(superseded.map(m => ({
       id: m.id.slice(0, 8),
       type: m.memory_type,
       summary: m.summary,
       importance: m.importance.toFixed(2),
-      daysSinceUpdate: ((now - m.updated_at) / (1000 * 60 * 60 * 24)).toFixed(1),
       updated: new Date(m.updated_at).toLocaleString('zh-CN'),
     })))
     console.groupEnd()
   }
 
-  return candidates
+  return superseded
 }
 
-async function prune(): Promise<number> {
-  const candidates = await prunePreview()
-  if (candidates.length === 0) return 0
-
+/** 物理删除所有 superseded 条目。只留 active。 */
+async function purgeSuperseded(): Promise<{ before: number; after: number; removed: number }> {
   const all = await readAll()
-  const now = Date.now()
-  const candidateIds = new Set(candidates.map(c => c.id))
-  let pruned = 0
-
-  for (const m of all) {
-    if (candidateIds.has(m.id) && m.status === 'active') {
-      m.status = 'superseded'
-      m.updated_at = now
-      pruned++
-    }
+  const before = all.length
+  const kept = all.filter(m => m.status === 'active')
+  const removed = before - kept.length
+  if (removed > 0) {
+    await writeAll(kept)
+    console.log(`[中期记忆] 清理完成: ${before} 条 → ${kept.length} 条 (删除 ${removed} 条 superseded)`)
+  } else {
+    console.log('[中期记忆] 没有 superseded 条目需要清理')
   }
-
-  if (pruned > 0) {
-    await writeAll(all)
-    console.log(`[中期记忆] prune: ${pruned} 条低重要性记忆已移除`)
-  }
-  return pruned
+  return { before, after: kept.length, removed }
 }
 
 // ============================================================================
@@ -643,19 +760,33 @@ function formatMemorySection(memories: MemoryItem[]): string {
 // 公开 API
 // ============================================================================
 
+/** 蝉主动搜索自己的记忆库。返回按 relevance 排序的结果 */
+async function search(query: string, limit = 5): Promise<MemoryItem[]> {
+  const active = await getActive()
+  if (!query || active.length === 0) return active.slice(0, limit)
+  const scored = active.map(m => ({
+    item: m,
+    score: calcRelevance(query, m) * 3 + m.importance * 0.5,
+  }))
+  scored.sort((a, b) => b.score - a.score)
+  return scored.slice(0, limit).map(s => s.item)
+}
+
 export const memoryRepo = {
   getAll,
   getActive,
   getTop,
+  search,
   upsert,
   invalidate,
   clearAll,
   consolidate,
   extractFromChat,
   extractAndStore,
+  extractAndStoreBatch,
   formatMemorySection,
-  prunePreview,
-  prune,
+  previewPurge,
+  purgeSuperseded,
   view,
   stats,
 }

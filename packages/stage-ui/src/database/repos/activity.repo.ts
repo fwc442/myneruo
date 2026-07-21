@@ -33,7 +33,7 @@
 
 import { generateText } from '@xsai/generate-text'
 import { nanoid } from 'nanoid'
-import { memoryRepo } from './memory.repo'
+
 
 // ============================================================================
 // Types
@@ -77,6 +77,10 @@ const ACTIVITY_DEFS: Record<string, ActivityDef> = {
   '看视频中': {
     energyRate: -(60 / (120 * 60)),    // -0.00833...
     rubberBandTarget: 30,
+  },
+  '打游戏中': {
+    energyRate: -(60 / (180 * 60)),    // -0.00556...，3h 掉 60%
+    rubberBandTarget: 25,
   },
 }
 
@@ -152,15 +156,15 @@ function ensureInit(): void {
 }
 
 // ============================================================================
-// 活动缓冲区 — 视觉帧积累 → 活动结束 → LLM 总结 → 中期记忆
+// 活动缓冲区 — 视觉帧积累 → 实时注入 [眼前] → 活动结束 → LLM 总结（不入库）
 //
 // 蝉在看视频/打游戏时，视觉或 agent 的输出持续追加到此缓冲区。
-// 活动结束时 fire-and-forget LLM 压缩成 2-3 句 → memoryRepo.upsert(fact, 0.3)。
+// 帧通过 formatStateSection 注入 [眼前] 行，让蝉在活动中有短时画面记忆。
+// 活动结束时总结不入中期记忆库，避免瞬态内容污染人格记忆。
 // 缓冲区纯内存，不持久化——丢了也没关系。
 // ============================================================================
 
-let frameBuffer: string[] = []
-const MAX_BUFFER_FRAMES = 200
+const MAX_BUFFER_FRAMES = 100
 
 interface SummarizeConfig {
   baseURL: string
@@ -168,28 +172,62 @@ interface SummarizeConfig {
   model: string
 }
 
-let _summarizeConfig: SummarizeConfig | null = null
+// B4 workaround: 模块级可变状态挂 window 确保全局单例，避免双加载导致分裂
+function _buf(): string[] {
+  const w = window as any
+  if (!w.__activityFrameBuffer) w.__activityFrameBuffer = []
+  return w.__activityFrameBuffer
+}
+function _cfg(): SummarizeConfig | null {
+  return (window as any).__activitySummarizeConfig || null
+}
+function _setCfg(c: SummarizeConfig): void {
+  (window as any).__activitySummarizeConfig = c
+}
+
+const MAX_FRAME_CHARS = 300
 
 function appendFrame(text: string): void {
   if (!text.trim()) return
-  frameBuffer.push(text)
-  if (frameBuffer.length > MAX_BUFFER_FRAMES) {
-    frameBuffer.shift()
+  const buf = _buf()
+  const trimmed = text.length > MAX_FRAME_CHARS ? text.slice(0, MAX_FRAME_CHARS) : text
+  buf.push(trimmed)
+  console.log(`[ActivityLog] 📦 帧已追加 (${buf.length}/${MAX_BUFFER_FRAMES}): "${trimmed.slice(0, 80)}..."`)
+  if (buf.length > MAX_BUFFER_FRAMES) {
+    buf.shift()
   }
 }
 
 function getFrameBuffer(): string[] {
-  return [...frameBuffer]
+  return [..._buf()]
+}
+
+/** 读取最近的 buffer 帧，给蝉在活动中回顾用。返回格式化文本 */
+function readBuffer(count = 5): string {
+  const buf = _buf()
+  const current = getCurrent()
+  if (buf.length === 0) {
+    return current
+      ? `你正在${current.what}，目前还没有积累画面描述。`
+      : '当前没有进行中的活动。'
+  }
+  const n = Math.min(count, 10)
+  const recent = buf.slice(-n)
+  const lines = recent.map((f, i) => `${buf.length - n + i + 1}. ${f}`)
+  const header = current
+    ? `你正在${current.what}。活动画面缓冲区共 ${buf.length} 条记录，以下是最新的 ${n} 条：`
+    : `活动画面缓冲区共 ${buf.length} 条记录，以下是最新的 ${n} 条：`
+  return [header, '', ...lines].join('\n')
 }
 
 function clearFrameBuffer(): void {
-  frameBuffer = []
+  _buf().length = 0
 }
 
 function bufferStatus(): { size: number; max: number; currentActivity: string | null } {
   const current = getCurrent()
   return {
-    size: frameBuffer.length,
+    size: _buf().length,
     max: MAX_BUFFER_FRAMES,
     currentActivity: current?.what || null,
   }
@@ -203,7 +241,7 @@ async function summarizeActivity(
   activityWhat: string,
   frames: string[],
 ): Promise<string | null> {
-  const cfg = _summarizeConfig
+  const cfg = _cfg()
   if (!cfg) {
     console.warn('[ActivityLog] 总结失败: 无 LLM 配置。请先发一条消息。')
     return null
@@ -227,14 +265,7 @@ async function summarizeActivity(
     const summary = (result.text || '').trim()
     if (!summary || summary === '无法识别具体内容') return null
 
-    await memoryRepo.upsert([{
-      memory_type: 'fact',
-      summary: `${activityWhat}时: ${summary.slice(0, 100)}`,
-      content: `蝉在${activityWhat}期间观察到: ${summary}`,
-      importance: 0.3,
-    }])
-
-    console.log(`[ActivityLog] 活动总结已写入中期记忆: "${summary.slice(0, 80)}..."`)
+    console.log(`[ActivityLog] 活动总结: "${summary.slice(0, 80)}..."`)
     return summary
   }
   catch (err) {
@@ -244,7 +275,7 @@ async function summarizeActivity(
 }
 
 function setSummarizeConfig(config: SummarizeConfig): void {
-  _summarizeConfig = config
+  _setCfg(config)
 }
 
 // ============================================================================
@@ -289,8 +320,9 @@ function end(endedBy: 'self' | 'interrupt' = 'self'): ActivityRecord | null {
   console.log(`[ActivityLog] ■ "${current.what}" 结束（${endedBy}）`)
 
   // 活动结束时如果有缓冲帧，fire-and-forget 总结
-  if (frameBuffer.length > 0) {
-    const frames = [...frameBuffer]
+  const buf = _buf()
+  if (buf.length > 0) {
+    const frames = [...buf]
     const activityWhat = current.what
     clearFrameBuffer()
     summarizeActivity(activityWhat, frames).catch(err => {
@@ -413,13 +445,16 @@ export const activityLog = {
   getFrameBuffer,
   /** 查看缓冲区状态：帧数 / 上限 / 当前活动 */
   bufferStatus: () => { ensureInit(); return bufferStatus() },
+  /** 读取缓冲区的最近 N 条画面描述（蝉在活动中回顾用） */
+  readBuffer: (count?: number) => { ensureInit(); return readBuffer(count) },
   /** 手动触发活动总结（调试用。需要先有一条聊天消息以获取 LLM 配置） */
   summarizeCurrentActivity: async () => {
     ensureInit()
-    if (frameBuffer.length === 0) { console.log('[ActivityLog] 缓冲区为空，无需总结'); return null }
+    const buf = _buf()
+    if (buf.length === 0) { console.log('[ActivityLog] 缓冲区为空，无需总结'); return null }
     const current = getCurrent()
     const what = current?.what || '未知活动'
-    const frames = [...frameBuffer]
+    const frames = [...buf]
     clearFrameBuffer()
     return summarizeActivity(what, frames)
   },

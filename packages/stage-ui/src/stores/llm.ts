@@ -9,7 +9,7 @@ import { uniqBy } from 'es-toolkit'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
-import { createActivityTool, createDiaryReadTool, createDiaryTool, createFeelTool, createIdleTool, createSparkCommandTool, debug, mcp } from '../tools'
+import { createActivityTool, createDiaryReadTool, createDiaryTool, createFeelTool, createIdleTool, createOpenVideoTool, createPlayGameTool, createPlaySoloGameTool, createReadActivityBufferTool, createSearchMemoryTool, createSparkCommandTool, debug, mcp } from '../tools'
 // Side-effect import: mounts window.seedRepo for console access
 import '../database/repos/seed.repo'
 // Side-effect import: mounts window.heartbeat for console access
@@ -37,29 +37,11 @@ function toolNameFrom(tool: Tool) {
   return candidate.function?.name ?? candidate.name
 }
 
-// ============================================================================
-// 活动门控：根据当前活动过滤工具列表
-//
-// 入口工具（如 builtIn_openVideo）始终可见。
-// 控制工具（如 builtIn_pauseVideo）仅在对应活动中注入 LLM。
-// 当前无视频工具链，此集合为空——为 modules/video/ 预留。
-// ============================================================================
-
-/** 仅在"看视频中"时可见的控制工具 */
-const VIDEO_SCOPED_TOOLS = new Set<string>([
-  // 预留：'builtIn_pauseVideo', 'builtIn_nextVideo', 'builtIn_volumeUp', ...
-])
+// 活动门控已移除——全工具始终可见，蝉自己判断用什么。如有 token 压力再考虑恢复。
 
 function filterToolsByActivity(tools: Tool[]): Tool[] {
-  const current = activityLog.getCurrent()
-  const isWatchingVideo = current?.what === '看视频中'
-
-  return tools.filter((tool) => {
-    const name = toolNameFrom(tool)
-    if (!name) return true
-    if (VIDEO_SCOPED_TOOLS.has(name) && !isWatchingVideo) return false
-    return true
-  })
+  // 不按活动过滤——全开放。蝉自己判断什么时候用什么工具。
+  return tools
 }
 
 // ============================================================================
@@ -112,7 +94,20 @@ function formatStateSection(
     formatParamLine('心情', curr.mood, prev?.mood, b.mood),
     formatParamLine('玩欲', curr.playDrive, prev?.playDrive, b.playDrive),
   ]
-  if (b.activity) lines.push(`正在：${b.activity}`)
+  // Q1：距上次外部输入的可读时间，替代旧的假用户心跳消息
+  if (typeof window !== 'undefined' && (window as any).heartbeat) {
+    const gap = (window as any).heartbeat._lastGap()
+    lines.push(`上次外部输入：${gap}`)
+  }
+  if (b.activity) {
+    lines.push(`正在：${b.activity}`)
+    const frames = activityLog.getFrameBuffer()
+    const recentFrames = frames.slice(-4, -1)
+    if (recentFrames.length > 0) {
+      const trimmed = recentFrames.map(f => f.length > 150 ? f.slice(0, 150) : f)
+      lines.push(`眼前：${trimmed.join(' | ')}`)
+    }
+  }
   if (b.recentEvents) lines.push(`刚刚：${b.recentEvents}`)
 
   return `══════════════\n【这是你此刻的真实感受——不是对话，是你的身体状态】\n${lines.join('\n')}\n══════════════`
@@ -152,8 +147,38 @@ export const useLLM = defineStore('llm', () => {
       // [刚刚] 已消费 → 清空，防止残留到下一轮
       stateMachine.setRecentEvents('')
 
-      // 中期记忆：取 top 6 相关记忆注入 system prompt
-      const topMemories = await memoryRepo.getTop(6)
+      // 中期记忆：取 top 6，按当前场景做关键词匹配
+      // context 融合四个信号：用户消息 + 当前活动 + 眼前画面 + 刚刚事件
+      // 人沉默时心跳薄脉搏没有新 user 消息，但画面和事件仍在更新 → 记忆不会冻结
+      const contextParts: string[] = []
+      const lastUserMsg = [...messages].reverse().find(m => m.role === 'user')
+      if (lastUserMsg?.content) {
+        if (typeof lastUserMsg.content === 'string') {
+          contextParts.push(lastUserMsg.content)
+        } else if (Array.isArray(lastUserMsg.content)) {
+          // chat.ts 把 content 从字符串转成了 [{type:'text', text:'...'}, ...] 数组
+          const text = lastUserMsg.content
+            .filter((p: any) => p.type === 'text')
+            .map((p: any) => p.text)
+            .join(' ')
+          if (text) contextParts.push(text)
+        }
+      }
+      if (buffer.activity) {
+        contextParts.push(`当前活动：${buffer.activity}`)
+      }
+      const recentFrames = activityLog.getFrameBuffer().slice(-4, -1)
+      if (recentFrames.length > 0) {
+        const trimmed = recentFrames.map(f => f.length > 150 ? f.slice(0, 150) : f)
+        contextParts.push(`眼前画面：${trimmed.join(' | ')}`)
+      }
+      if (buffer.recentEvents) {
+        contextParts.push(`刚刚发生：${buffer.recentEvents}`)
+      }
+      const context = contextParts.length > 0 ? contextParts.join('\n') : undefined
+
+      const debugScores = (typeof window !== 'undefined') && (window as any).__debugMemoryScores
+      const topMemories = await memoryRepo.getTop(6, context, debugScores)
       const memorySection = memoryRepo.formatMemorySection(topMemories)
 
       const HISTORY_NOTICE = '——\n以下对话是过去发生的事。其中蝉说的话反映的是当时的感受，不一定是你现在的真实状态。\n——'
@@ -206,9 +231,19 @@ export const useLLM = defineStore('llm', () => {
               ...await createFeelTool(),
               ...await createIdleTool(),
               ...await createActivityTool(),
+              ...await createReadActivityBufferTool(),
+              ...await createSearchMemoryTool(),
+              ...await createOpenVideoTool().catch(e => { console.error('[llm] openVideo FAILED:', e); return [] }),
+              ...await createPlayGameTool().catch(e => { console.error('[llm] playGame FAILED:', e); return [] }),
+              ...await createPlaySoloGameTool().catch(e => { console.error('[llm] playSoloGame FAILED:', e); return [] }),
             ].toReversed(),
             tool => toolNameFrom(tool) ?? tool,
           ).toReversed()
+
+          console.log('[llm] 工具数:', allTools.length,
+            'playSoloGame:', allTools.some(t => (t.function?.name || t.name) === 'builtIn_playSoloGame'),
+            'openVideo:', allTools.some(t => (t.function?.name || t.name) === 'builtIn_openVideo'),
+            'playGame:', allTools.some(t => (t.function?.name || t.name) === 'builtIn_playGame'))
 
           // 活动门控：根据当前活动过滤工具（当前无视频工具，为 modules/video/ 预留）
           return filterToolsByActivity(allTools)

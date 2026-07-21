@@ -10,6 +10,7 @@ import { ref } from 'vue'
 import { useVisionStore } from '../../stores/modules/vision'
 import { useProvidersStore } from '../../stores/providers'
 import { getVisionWorkload } from './use-vision-workloads'
+import { activityLog } from '../../database/repos/activity.repo'
 
 export interface VisionInferenceInput {
   imageDataUrl: string
@@ -61,9 +62,10 @@ export function useVisionInference() {
       } satisfies ChatProvider
       : provider
 
-    // 连续性：把上一帧的描述作为上下文，让模型感知变化
-    const previousContext = lastText.value
-      ? `\n\n上一帧你看到的是：${lastText.value}\n\n请描述当前画面。如果画面有变化，请说明发生了什么。`
+    // 从 buffer 取最近 1-2 帧作为上下文，让模型感知变化（帧间有间隔，不连续）
+    const recentFrames = activityLog.getFrameBuffer().slice(-2)
+    const previousContext = recentFrames.length > 0
+      ? `\n\n过去数帧描述，不代表连续画面，仅作为参考：${recentFrames.join(' | ')}\n\n请描述当前画面内容。`
       : ''
 
     const contentParts: CommonContentPart[] = [

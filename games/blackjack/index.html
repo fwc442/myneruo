@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>21 点 — 蝉 vs 庄家</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0d5e2e; font-family: system-ui, sans-serif;
+    display: flex; flex-direction: column; align-items: center;
+    min-height: 100vh; color: #f0e6c0;
+  }
+  h1 { margin: 28px 0 4px; font-size: 26px; letter-spacing: 3px; }
+  .sub { font-size: 13px; color: #8ab890; margin-bottom: 20px; }
+
+  .table { display: flex; gap: 40px; margin-bottom: 16px; flex-wrap: wrap; justify-content: center; }
+  .hand {
+    background: #1a6b35; border: 2px solid #3a9b55; border-radius: 12px;
+    padding: 18px 24px; min-width: 220px; text-align: center;
+  }
+  .hand h3 { font-size: 14px; color: #9bc8a0; margin-bottom: 10px; }
+  .cards { font-size: 32px; letter-spacing: 6px; min-height: 44px; }
+  .value { font-size: 20px; font-weight: bold; margin-top: 6px; }
+
+  .status { font-size: 17px; margin: 12px 0; min-height: 28px; color: #ffd666; font-weight: bold; }
+  .result { font-size: 22px; margin: 8px 0; min-height: 32px; }
+
+  .btn { display: flex; gap: 12px; margin-top: 6px; }
+  button {
+    background: #c8960c; color: #1a1a1a; border: none; padding: 10px 28px;
+    border-radius: 6px; cursor: pointer; font-size: 16px; font-weight: bold;
+    letter-spacing: 1px;
+  }
+  button:hover { background: #e0a810; }
+  button:disabled { background: #555; color: #888; cursor: default; }
+
+  .hint { margin-top: 20px; font-size: 12px; color: #6a9a70; }
+</style>
+</head>
+<body>
+
+<h1>🃏 21 点</h1>
+<div class="sub">蝉 vs 庄家</div>
+
+<div class="table">
+  <div class="hand">
+    <h3>蝉的手牌</h3>
+    <div class="cards" id="playerCards">—</div>
+    <div class="value" id="playerValue"></div>
+  </div>
+  <div class="hand">
+    <h3>庄家手牌</h3>
+    <div class="cards" id="dealerCards">—</div>
+    <div class="value" id="dealerValue"></div>
+  </div>
+</div>
+
+<div class="status" id="status"></div>
+<div class="result" id="result"></div>
+
+<div class="hint">蝉通过心跳+工具调用决定要牌/停牌。你只需要看着。</div>
+
+<script>
+const API = 'http://localhost:3457'
+
+let state = null
+
+function render() {
+  if (!state) return
+  document.getElementById('playerCards').textContent = (state.playerHand || []).join(' ') || '—'
+  document.getElementById('dealerCards').textContent = (state.dealerHand || []).join(' ') || '—'
+  document.getElementById('playerValue').textContent = state.playerValue != null ? `${state.playerValue} 点` : ''
+  document.getElementById('dealerValue').textContent = state.dealerValue != null ? `${state.dealerValue} 点` : ''
+  document.getElementById('status').textContent = state.message || ''
+  document.getElementById('result').textContent = state.result === 'win' ? '蝉赢了！'
+    : state.result === 'bust' || state.result === 'lose' ? '庄家胜'
+    : state.result === 'push' ? '平局' : ''
+}
+
+async function fetchState() {
+  const res = await fetch(`${API}/api/state`)
+  state = await res.json()
+  render()
+}
+
+// 轮询
+setInterval(fetchState, 500)
+fetchState()
+</script>
+</body>
+</html>

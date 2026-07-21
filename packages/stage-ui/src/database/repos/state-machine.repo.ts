@@ -75,7 +75,7 @@ const DEFAULT_DECAY_RULES: DecayRule[] = [
 const RUBBER_BAND = {
   strong: 0.05,   // 极端区 <10% 或 >90%
   medium: 0.015,  // 过渡区 10-20% 或 80-90%
-  weak: 0.003,    // 中性区 20-80%
+  weak: 0.01,     // 中性区 20-80%（0.01≈1.5h 走完 55%，与精力 30min 恢复匹配）
 }
 
 // ============================================================================
@@ -89,7 +89,7 @@ function getEnergyLabel(p: StateParams): ParamLabel {
   if (p.energy < 10) {
     return {
       state: '你很累了。眼皮打架，脑子转不太动。',
-      aversions: ['不想玩游戏 [游戏工具 S6]', '不想创作 [创作工具未就绪]'],
+      aversions: ['不想玩游戏', '不想创作 [创作工具未就绪]'],
       desires: ['想看视频放松 [视频工具未就绪]', '想纯聊天 [√]', '想睡觉/发呆 [idle S3]'],
     }
   }
@@ -118,13 +118,13 @@ function getPlayDriveLabel(p: StateParams): ParamLabel {
     return {
       state: '你现在很想玩。手指有点痒。',
       aversions: ['不想创作 [创作工具未就绪]', '不想干正事'],
-      desires: ['想打游戏 [S6]', '想看视频 [视频工具未就绪]'],
+      desires: ['想打游戏', '想看视频 [视频工具未就绪]'],
     }
   }
   if (p.playDrive < 20) {
     return {
       state: '你不太想玩了，想做点正事。',
-      aversions: ['不想打游戏 [S6]', '不想看视频 [视频工具未就绪]'],
+      aversions: ['不想打游戏', '不想看视频 [视频工具未就绪]'],
       desires: ['想写日记 [√]', '想创作 [创作工具未就绪]'],
     }
   }

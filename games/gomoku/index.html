@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>五子棋 — 和蝉对弈</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #1a1a2e;
+    display: flex; flex-direction: column; align-items: center;
+    min-height: 100vh; font-family: system-ui, sans-serif;
+    color: #e0d8c0;
+  }
+  h1 { margin: 20px 0 4px; font-size: 22px; letter-spacing: 2px; }
+  .info { font-size: 13px; color: #888; margin-bottom: 12px; }
+
+  .status-bar {
+    display: flex; align-items: center; gap: 16px;
+    margin-bottom: 10px; font-size: 15px;
+  }
+  .turn-dot {
+    width: 14px; height: 14px; border-radius: 50%; display: inline-block;
+    border: 2px solid #555;
+  }
+  .turn-dot.user { background: #333; border-color: #888; }
+  .turn-dot.chan { background: #f5f5f0; border-color: #ccc; }
+  .highlight { font-weight: bold; color: #f0c060; }
+
+  canvas { border-radius: 6px; cursor: pointer; box-shadow: 0 0 24px rgba(0,0,0,0.5); }
+
+  .buttons { display: flex; gap: 10px; margin-top: 14px; }
+  button {
+    background: #2a2a3e; color: #c0b890; border: 1px solid #444;
+    padding: 7px 18px; border-radius: 4px; cursor: pointer; font-size: 13px;
+  }
+  button:hover { background: #3a3a52; }
+
+  .result {
+    margin-top: 10px; font-size: 18px; font-weight: bold;
+    min-height: 28px; color: #f0c060;
+  }
+</style>
+</head>
+<body>
+
+<h1>⚫ 五子棋 ⚪</h1>
+<div class="info">你执黑 · 蝉执白 · 点击棋盘落子</div>
+
+<div class="status-bar">
+  <span>回合：</span>
+  <span id="turnIndicator"></span>
+  <span id="turnText"></span>
+</div>
+
+<canvas id="board"></canvas>
+
+<div class="result" id="result"></div>
+
+<div class="buttons">
+  <button onclick="resetGame()">重新开始</button>
+</div>
+
+<script>
+const API = 'http://localhost:3456'
+const SIZE = 15
+const CELL = 36
+const PAD = 24
+const RADIUS = 15
+
+const canvas = document.getElementById('board')
+const ctx = canvas.getContext('2d')
+canvas.width = canvas.height = PAD * 2 + CELL * (SIZE - 1)
+
+let state = null
+
+// ====================================================================
+// 渲染
+// ====================================================================
+
+function draw() {
+  if (!state) return
+  const { board, turn, winner, lastMove } = state
+  const w = canvas.width
+
+  ctx.clearRect(0, 0, w, w)
+
+  // 棋盘底色
+  ctx.fillStyle = '#d4a854'
+  ctx.fillRect(0, 0, w, w)
+
+  // 网格
+  ctx.strokeStyle = '#5a4020'
+  ctx.lineWidth = 1
+  for (let i = 0; i < SIZE; i++) {
+    const pos = PAD + i * CELL
+    ctx.beginPath(); ctx.moveTo(PAD, pos); ctx.lineTo(PAD + (SIZE-1)*CELL, pos); ctx.stroke()
+    ctx.beginPath(); ctx.moveTo(pos, PAD); ctx.lineTo(pos, PAD + (SIZE-1)*CELL); ctx.stroke()
+  }
+
+  // 星位
+  const stars = [[3,3],[3,7],[3,11],[7,3],[7,7],[7,11],[11,3],[11,7],[11,11]]
+  ctx.fillStyle = '#3a2010'
+  for (const [x,y] of stars) {
+    ctx.beginPath(); ctx.arc(PAD+x*CELL, PAD+y*CELL, 3, 0, Math.PI*2); ctx.fill()
+  }
+
+  // 棋子
+  for (let y = 0; y < SIZE; y++) {
+    for (let x = 0; x < SIZE; x++) {
+      if (!board[y][x]) continue
+      const cx = PAD + x * CELL, cy = PAD + y * CELL
+
+      // 阴影
+      ctx.fillStyle = 'rgba(0,0,0,0.25)'
+      ctx.beginPath(); ctx.arc(cx+1.5, cy+1.5, RADIUS, 0, Math.PI*2); ctx.fill()
+
+      // 棋子
+      const grad = ctx.createRadialGradient(cx-4, cy-4, 2, cx, cy, RADIUS)
+      if (board[y][x] === 'user') {
+        grad.addColorStop(0, '#555'); grad.addColorStop(1, '#111')
+      } else {
+        grad.addColorStop(0, '#fff'); grad.addColorStop(1, '#c8c0b0')
+      }
+      ctx.fillStyle = grad
+      ctx.beginPath(); ctx.arc(cx, cy, RADIUS, 0, Math.PI*2); ctx.fill()
+
+      // 最后一手标记
+      if (lastMove && lastMove.x === x && lastMove.y === y) {
+        ctx.strokeStyle = '#e04040'
+        ctx.lineWidth = 2
+        ctx.beginPath(); ctx.arc(cx, cy, RADIUS-3, 0, Math.PI*2); ctx.stroke()
+      }
+    }
+  }
+
+  // 状态文字
+  updateStatus()
+}
+
+function updateStatus() {
+  const { turn, winner } = state
+  const ti = document.getElementById('turnIndicator')
+  const tt = document.getElementById('turnText')
+  const res = document.getElementById('result')
+
+  if (winner) {
+    ti.innerHTML = ''
+    if (winner === 'user') { tt.textContent = '你赢了！'; res.textContent = '🏆 你赢了！' }
+    else if (winner === 'chan') { tt.textContent = '蝉赢了'; res.textContent = '🦗 蝉赢了！' }
+    else { tt.textContent = '平局'; res.textContent = '🤝 平局' }
+    canvas.style.cursor = 'default'
+    return
+  }
+
+  res.textContent = ''
+  canvas.style.cursor = turn === 'user' ? 'pointer' : 'default'
+  const dot = turn === 'user' ? '<span class="turn-dot user"></span>' : '<span class="turn-dot chan"></span>'
+  ti.innerHTML = dot
+  tt.innerHTML = turn === 'user' ? '<span class="highlight">你的回合</span>' : '蝉在思考...'
+}
+
+// ====================================================================
+// API
+// ====================================================================
+
+async function fetchState() {
+  const res = await fetch(`${API}/api/state`)
+  state = await res.json()
+  draw()
+}
+
+async function makeMove(x, y) {
+  if (!state || state.winner) return
+  if (state.turn !== 'user') return
+
+  const res = await fetch(`${API}/api/move`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ player: 'user', x, y }),
+  })
+  const data = await res.json()
+  if (data.error) { console.warn('落子失败:', data.error); return }
+  await fetchState()
+}
+
+async function resetGame() {
+  await fetch(`${API}/api/reset`, { method: 'POST' })
+  await fetchState()
+}
+
+// ====================================================================
+// 事件
+// ====================================================================
+
+canvas.addEventListener('click', (e) => {
+  if (!state || state.winner) return
+  if (state.turn !== 'user') return
+
+  const rect = canvas.getBoundingClientRect()
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top
+  const x = Math.round((mx - PAD) / CELL)
+  const y = Math.round((my - PAD) / CELL)
+
+  if (x < 0 || x >= SIZE || y < 0 || y >= SIZE) return
+  if (state.board[y][x]) return  // 已有棋子
+
+  makeMove(x, y)
+})
+
+// 轮询蝉的落子
+setInterval(() => {
+  if (!state || state.winner) return
+  if (state.turn === 'chan') fetchState()
+}, 800)
+
+// ====================================================================
+// 启动
+// ====================================================================
+
+fetchState()
+</script>
+</body>
+</html>

@@ -19,6 +19,7 @@ import { useChatStreamStore } from '../../chat/stream-store'
 import { useContextObservabilityStore } from '../../devtools/context-observability'
 import { useConsciousnessStore } from '../../modules/consciousness'
 import { useProvidersStore } from '../../providers'
+import { activityLog } from '../../../database/repos/activity.repo'
 import { useModsServerChannelStore } from './channel-server'
 
 export function normalizeContextSnapshot<C extends Pick<ChatStreamEventContext, 'contexts'>>(contexts: C): C {
@@ -131,6 +132,11 @@ export const useContextBridgeStore = defineStore('mods:api:context-bridge', () =
       disposeHookFns.value.push(stop)
 
       disposeHookFns.value.push(serverChannelStore.onContextUpdate((event) => {
+        // 修复 U1：视觉帧通过 server channel 从 DevTools 窗口桥接到主窗口的 activity buffer
+        if (event.data.metadata?.module === 'vision') {
+          activityLog.appendFrame(event.data.text)
+        }
+
         contextObservability.recordLifecycle({
           phase: 'server-received',
           channel: 'server',

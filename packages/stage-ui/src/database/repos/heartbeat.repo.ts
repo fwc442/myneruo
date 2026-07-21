@@ -45,6 +45,7 @@
  *   heartbeat._previewThin()         预览下条薄脉搏 { hasChanges, chatLine }
  *   heartbeat._previewFull()         预览下条完整脉搏
  *   heartbeat._setNoInputInterval(ms) 修改无输入触发间隔（毫秒）
+ *   heartbeat._lastGap()             距上次外部输入的可读时间字符串
  *
  * ## S6 事件合成引擎（event-synthesis.repo.ts）
  *
@@ -61,6 +62,7 @@ import { useProvidersStore } from '../../stores/providers'
 import { useVisionOrchestratorStore } from '../../stores/modules/vision'
 import { activityLog } from './activity.repo'
 import { eventSynthesis } from './event-synthesis.repo'
+import { gameAgent } from './game-agent.repo'
 import { stateMachine } from './state-machine.repo'
 
 // ============================================================================
@@ -104,10 +106,10 @@ function getPendingEvents(): { narrative: string; chatLine: string }[] {
 // Content generation
 // ============================================================================
 
-function checkForChanges(): {
+async function checkForChanges(): Promise<{
   hasChanges: boolean
   chatLine: string
-} {
+}> {
   stateMachine.tick()
 
   // 清空上一轮 [刚刚]——已被上一次 LLM 调用消费
@@ -178,6 +180,18 @@ function checkForChanges(): {
     }
   }
 
+
+	  // 游戏状态轮询：打游戏中时查询棋局，蝉的回合 → 推入 [刚刚]
+	  const gameSummary = await gameAgent.pollGameState()
+	  if (gameSummary) {
+	    parts.push(gameSummary)
+	    console.log("[💓 心跳] 游戏状态已注入 [刚刚]")
+	  }
+  		  const bjSummary = await gameAgent.pollBlackjackState()
+  		  if (bjSummary) {
+  		    parts.push(bjSummary)
+  		    console.log("[💓 心跳] 21点状态已注入 [刚刚]")
+  		  }
   // 保存快照供下次对比
   lastLabelSnapshot = {
     energy: buffer.energy.state,
@@ -237,6 +251,17 @@ function setNoInputInterval(ms: number): void {
 // LLM trigger
 // ============================================================================
 
+/** 距上次外部输入的可读时间字符串，供 llm.ts 注入状态缓冲区 */
+function lastGap(): string {
+  const sec = (Date.now() - lastHumanInputTime) / 1000
+  if (sec < 60) return '刚刚'
+  const min = Math.round(sec / 60)
+  if (min < 60) return `${min} 分钟前`
+  const hr = Math.round(min / 60)
+  if (hr < 24) return `${hr} 小时前`
+  return '> 24 小时'
+}
+
 async function firePulse(
   chatLine: string,
   mode: string,
@@ -271,9 +296,12 @@ async function firePulse(
   const time = new Date().toLocaleTimeString()
   console.log(`[💓 心跳] ${time} — ${mode} → ${chatLine}`)
 
-  // P2.1: source='heartbeat' 替代了旧的 window.__heartbeatTriggered hack
+  // Q1 重构：心跳不再创建假用户消息。传入 source='heartbeat'，
+  // chat.ts 的 performSend 检测到后跳过用户消息创建，仅调用 LLM。
+  // 变化内容已在 checkForChanges 中写入 stateMachine.setRecentEvents()，
+  // 通过状态缓冲区的 [刚刚] 字段自然注入。
   await chatOrchestrator.ingest(
-    chatLine,
+    '',
     { model: modelId, chatProvider },
     sessionId,
     'heartbeat',
@@ -294,7 +322,7 @@ async function triggerThinPulse(): Promise<void> {
   isSending = true
 
   try {
-    const { hasChanges, chatLine } = checkForChanges()
+    const { hasChanges, chatLine } = await checkForChanges()
 
     if (hasChanges) {
       thinEmptyCount = 0
@@ -349,6 +377,7 @@ async function send(message?: string): Promise<void> {
     }
     catch { return }
 
+    // 手动自定义消息走 ingest，作为外部输入
     await chatOrchestrator.ingest(message, { model: modelId, chatProvider }, sessionId, 'heartbeat')
     return
   }
@@ -393,7 +422,7 @@ export const heartbeat = {
   start,
   stop,
   status,
-  _previewThin: () => checkForChanges(),
+  _previewThin: () => checkForChanges(), // 返回 Promise
   _previewFull: () => {
     stateMachine.tick()
     activityLog.checkTimeout()
@@ -406,6 +435,8 @@ export const heartbeat = {
   _scheduleNoInputTimer: scheduleNoInputTimer,
   /** 修改无输入触发间隔（毫秒），默认 2min 测试 */
   _setNoInputInterval: setNoInputInterval,
+  /** 距上次外部输入的可读时间字符串，供 llm.ts 注入状态缓冲区 */
+  _lastGap: lastGap,
 }
 
 if (typeof window !== 'undefined') {

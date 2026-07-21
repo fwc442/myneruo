@@ -26,8 +26,11 @@ import { useLLM } from './llm'
 import { useConsciousnessStore } from './modules/consciousness'
 import { activityLog } from '../database/repos/activity.repo'
 import { eventSynthesis } from '../database/repos/event-synthesis.repo'
+import { gameAgent } from '../database/repos/game-agent.repo'
 import { heartbeat } from '../database/repos/heartbeat.repo'
 import { memoryRepo } from '../database/repos/memory.repo'
+import { stateMachine } from '../database/repos/state-machine.repo'
+import { useVisionProcessingStore } from './modules/vision'
 
 function cloneStreamingMessage(message: StreamingAssistantMessage): StreamingAssistantMessage {
   try {
@@ -59,6 +62,7 @@ interface QueuedSend {
   options: SendOptions
   generation: number
   sessionId: string
+  source?: 'user' | 'heartbeat' | 'agent'
   cancelled?: boolean
   deferred: {
     resolve: () => void
@@ -93,10 +97,30 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
   const pendingQueuedSendCount = computed(() => pendingQueuedSends.value.length)
   const hooks = createChatHooks()
 
+  // M1 攒轮提取：每 N 轮对话批量提取一次中期记忆，而非每轮都调 LLM
+  const EXTRACTION_BATCH_SIZE = 5
+  const extractionBatch: { userMessage: string; assistantMessage: string }[] = []
+  let lastExtractionConfig: { baseURL: string; apiKey: string; model: string } | null = null
+
+  function flushExtraction() {
+    if (extractionBatch.length === 0) return
+    if (!lastExtractionConfig) {
+      console.warn('[中期记忆] 无法 flush：没有 LLM 配置')
+      return
+    }
+    const rounds = extractionBatch.splice(0)
+    console.log(`[中期记忆] flush ${rounds.length} 轮剩余对话触发批量提取`)
+    memoryRepo.extractAndStoreBatch(rounds, lastExtractionConfig)
+      .catch(err => console.warn('[中期记忆] flush 提取失败:', err))
+  }
+
+  // 控制台调试：window.__flushExtraction()
+  ;(window as any).__flushExtraction = flushExtraction
+
   const sendQueue = createQueue<QueuedSend>({
     handlers: [
       async ({ data }) => {
-        const { sendingMessage, options, generation, deferred, sessionId, cancelled } = data
+        const { sendingMessage, options, generation, deferred, sessionId, cancelled, source } = data
 
         if (cancelled)
           return
@@ -107,7 +131,7 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
         }
 
         try {
-          await performSend(sendingMessage, options, generation, sessionId)
+          await performSend(sendingMessage, options, generation, sessionId, source)
           deferred.resolve()
         }
         catch (error) {
@@ -130,8 +154,10 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
     options: SendOptions,
     generation: number,
     sessionId: string,
+    source: 'user' | 'heartbeat' | 'agent' = 'user',
   ) {
-    if (!sendingMessage && !options.attachments?.length)
+    // Q1 重构：心跳不创建用户消息。source='heartbeat' 时跳过空消息检查。
+    if (!sendingMessage && !options.attachments?.length && source !== 'heartbeat')
       return
 
     chatSession.ensureSession(sessionId)
@@ -142,12 +168,12 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
     if (minecraftContext)
       chatContext.ingestContextMessage(minecraftContext)
 
+    const isHeartbeat = source === 'heartbeat'
     const sendingCreatedAt = Date.now()
-    // TODO: Expire or prune stale runtime contexts from disconnected services before composing.
-    // The Minecraft page already times out service liveness locally, but the shared chat context
-    // snapshot can still retain the last runtime context:update until we add cross-store expiry.
+    // Q1 重构：心跳不创建假用户消息。source='heartbeat' 时 role 用 'system' 防止污染聊天历史。
+    const userMsgRole = isHeartbeat ? 'system' as const : 'user' as const
     const streamingMessageContext: ChatStreamEventContext = {
-      message: { role: 'user', content: sendingMessage, createdAt: sendingCreatedAt, id: nanoid() },
+      message: { role: userMsgRole, content: sendingMessage, createdAt: sendingCreatedAt, id: nanoid() },
       contexts: chatContext.getContextsSnapshot(),
       composedMessage: [],
       input: options.input,
@@ -156,7 +182,7 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
       phase: 'before-compose',
       channel: 'chat',
       sessionId,
-      textPreview: sendingMessage,
+      textPreview: sendingMessage || '(heartbeat pulse)',
       details: {
         contexts: streamingMessageContext.contexts,
       },
@@ -214,12 +240,15 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
       if (shouldAbort())
         return
 
-      chatSession.appendSessionMessage(sessionId, {
-        role: 'user',
-        content: finalContent,
-        createdAt: sendingCreatedAt,
-        id: nanoid(),
-      })
+      // Q1 重构：心跳不创建假用户消息。仅外部输入写入聊天历史。
+      if (!isHeartbeat) {
+        chatSession.appendSessionMessage(sessionId, {
+          role: 'user',
+          content: finalContent,
+          createdAt: sendingCreatedAt,
+          id: nanoid(),
+        })
+      }
       const sessionMessagesForSend = chatSession.getSessionMessages(sessionId)
 
       const categorizer = createStreamingCategorizer(activeProvider.value)
@@ -306,6 +335,15 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
       })
 
       const contextsSnapshot = chatContext.getContextsSnapshot()
+      // 视觉未运行时清除残留的视觉 context，避免蝉"看到"不存在的东西
+      const visionRunning = useVisionProcessingStore().isRunning
+      if (!visionRunning) {
+        const visionKeys = Object.keys(contextsSnapshot).filter(k => k.startsWith('vision:'))
+        if (visionKeys.length > 0) {
+          console.log('[chat] 视觉未运行，清除残留 context:', visionKeys)
+          for (const k of visionKeys) delete contextsSnapshot[k]
+        }
+      }
       const contextPromptText = formatContextPromptText(contextsSnapshot)
       if (contextPromptText) {
         // Merge context into the latest user message instead of inserting a
@@ -379,6 +417,10 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
       let llmFirstTokenEmitted = false
 
       try {
+        // 游戏状态预注入：人说话时也检查棋局，确保蝉的 [刚刚] 里有最新棋盘
+        const gameState = await gameAgent.pollGameState()
+        if (gameState) stateMachine.setRecentEvents(gameState)
+
         // FUTURE: auto-injection hook for seed conversation package
         // When context is empty (newMessages.length <= 2, i.e. only system + user message),
         // seedRepo.inject() could auto-restore personality from saved seed conversations.
@@ -471,11 +513,14 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
         }
         // 同步 LLM 配置给活动总结用
         activityLog.setSummarizeConfig(summarizeConfig)
-        memoryRepo.extractAndStore(
-          sendingMessage,
-          fullText,
-          summarizeConfig,
-        ).catch(err => console.warn('[中期记忆] 后台提取失败:', err))
+        lastExtractionConfig = summarizeConfig
+        extractionBatch.push({ userMessage: sendingMessage, assistantMessage: fullText })
+        if (extractionBatch.length >= EXTRACTION_BATCH_SIZE) {
+          const rounds = extractionBatch.splice(0)
+          console.log(`[中期记忆] 攒 ${rounds.length} 轮触发批量提取`)
+          memoryRepo.extractAndStoreBatch(rounds, summarizeConfig)
+            .catch(err => console.warn('[中期记忆] 批量提取失败:', err))
+        }
       }
 
       if (isForegroundSession()) {
@@ -517,6 +562,7 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
         options,
         generation,
         sessionId,
+        source,
         deferred: { resolve, reject },
       })
     })
