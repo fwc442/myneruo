@@ -772,6 +772,11 @@ async function search(query: string, limit = 5): Promise<MemoryItem[]> {
   return scored.slice(0, limit).map(s => s.item)
 }
 
+/** M1 攒轮提取期间，chat.ts 每轮调用，确保 consolidate 等手动命令总有配置可用。 */
+function setLLMConfig(config: ExtractionConfig): void {
+  lastLLMConfig = config
+}
+
 export const memoryRepo = {
   getAll,
   getActive,
@@ -781,6 +786,7 @@ export const memoryRepo = {
   invalidate,
   clearAll,
   consolidate,
+  setLLMConfig,
   extractFromChat,
   extractAndStore,
   extractAndStoreBatch,

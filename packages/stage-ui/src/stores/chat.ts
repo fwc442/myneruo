@@ -417,37 +417,64 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
       let llmFirstTokenEmitted = false
 
       try {
-        // 游戏状态预注入：人说话时也检查棋局，确保蝉的 [刚刚] 里有最新棋盘
+        // 游戏状态预注入：查询五子棋和21点，确保蝉的 [刚刚] 里有最新对局信息
         const gameState = await gameAgent.pollGameState()
         if (gameState) stateMachine.setRecentEvents(gameState)
+        const bjState = await gameAgent.pollBlackjackState()
+        if (bjState) stateMachine.setRecentEvents(bjState)
 
-        // FUTURE: auto-injection hook for seed conversation package
-        // When context is empty (newMessages.length <= 2, i.e. only system + user message),
-        // seedRepo.inject() could auto-restore personality from saved seed conversations.
-        // Trigger sources: 'startup' (new session), 'heartbeat' (periodic check),
-        // 'drift-detected' (persona drift score exceeds threshold).
-        await llmStore.stream(options.model, options.chatProvider, newMessages as Message[], {
+        // Q2: 保存 [刚刚]——Phase 1 的 stream 会消费掉它，Phase 2 需要恢复
+        const savedRecentEvents = stateMachine.getBuffer().recentEvents
+
+        // ---- Q2: Phase 1 - 行动决策 ----
+        // 蝉先决定：想做一件事，还是单纯聊天？
+        // 想做 → 只调工具，不许说话。工具结果回来后再说话。
+        // 只聊天 → 正常回复。零额外开销。
+        const ACT_PHASE = `
+══════════════
+蝉(You)，你想做一件事吗(´・ω・\`)？
+
+想做 → 先调工具，拿到真实结果后再说话。
+       ⚠️ 没调工具就是没做，不许在文字里假装做了。
+
+只想说话 → 正常回复就好。
+══════════════`
+
+        const phase1Messages = newMessages.map(m => ({ ...m })) as Message[]
+        const p1SysIdx = phase1Messages.findIndex(m => m.role === 'system')
+        if (p1SysIdx >= 0) {
+          phase1Messages[p1SysIdx] = {
+            ...phase1Messages[p1SysIdx],
+            content: (phase1Messages[p1SysIdx].content as string) + ACT_PHASE,
+          }
+        }
+
+        let phase1Text = ''
+        let phase1HadTools = false
+        const phase1Results: string[] = []
+
+        await llmStore.stream(options.model, options.chatProvider, phase1Messages, {
           headers,
           tools: options.tools,
-          // NOTICE: xsai stream may emit `finish` before tool steps continue, so keep waiting until
-          // the final non-tool finish to avoid ending the chat turn with no assistant reply.
           waitForTools: true,
           onStreamEvent: async (event: StreamEvent) => {
             switch (event.type) {
               case 'tool-call':
+                phase1HadTools = true
                 toolCallQueue.enqueue({
                   type: 'tool-call',
                   toolCall: event,
                 })
-
                 break
               case 'tool-result':
+                phase1Results.push(
+                  typeof event.result === 'string' ? event.result : JSON.stringify(event.result),
+                )
                 toolCallQueue.enqueue({
                   type: 'tool-call-result',
                   id: event.toolCallId,
                   result: event.result,
                 })
-
                 break
               case 'tool-error':
                 toolCallQueue.enqueue({
@@ -456,17 +483,9 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
                   isError: true,
                   result: event.result,
                 })
-
                 break
               case 'text-delta':
-                if (!llmFirstTokenEmitted) {
-                  llmFirstTokenEmitted = true
-                  llmSpan.addEvent(IOEvents.LLMFirstToken, {
-                    [IOAttributes.LLM_TTFT]: performance.now() - llmRequestTs,
-                  })
-                }
-                fullText += event.text
-                await parser.consume(event.text)
+                phase1Text += event.text
                 break
               case 'finish':
                 break
@@ -475,6 +494,98 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
             }
           },
         })
+
+        if (phase1HadTools && phase1Results.length > 0) {
+          // 恢复 [刚刚]——Phase 1 的 stream 消费了它，Phase 2 需要游戏状态等上下文
+          if (savedRecentEvents) {
+            stateMachine.setRecentEvents(savedRecentEvents)
+          }
+
+          // Phase 1 的工具可能改变了游戏状态（开局/落子/要牌），重新轮询
+          const freshGameState = await gameAgent.pollGameState()
+          if (freshGameState) stateMachine.setRecentEvents(freshGameState)
+          const freshBjState = await gameAgent.pollBlackjackState()
+          if (freshBjState) stateMachine.setRecentEvents(freshBjState)
+
+          // 蝉想做事！注入真实工具结果，进入 Phase 2 基于事实说话
+          const SPEAK_PHASE = `
+══════════════
+你刚才执行了操作，以下是真实结果：
+
+${phase1Results.join('\n')}
+
+现在基于这些真实结果，自然地说话吧(´・ω・\`)。
+══════════════`
+
+          const p2SysIdx = newMessages.findIndex(m => m.role === 'system')
+          if (p2SysIdx >= 0) {
+            newMessages[p2SysIdx] = {
+              ...newMessages[p2SysIdx],
+              content: (newMessages[p2SysIdx].content as string) + SPEAK_PHASE,
+            }
+          }
+          // 继续走 Phase 2 stream——正常流式输出到 UI
+        }
+        else {
+          // 蝉只想聊天。Phase 1 的文字就是回复，跳过 Phase 2。
+          fullText = phase1Text
+          if (phase1Text) {
+            await parser.consume(phase1Text)
+          }
+        }
+
+        // Phase 2: 仅当蝉调了工具时走这里（正常流式输出到 UI）
+        if (!fullText) {
+          await llmStore.stream(options.model, options.chatProvider, newMessages as Message[], {
+            headers,
+            tools: options.tools,
+            // NOTICE: xsai stream may emit `finish` before tool steps continue, so keep waiting until
+            // the final non-tool finish to avoid ending the chat turn with no assistant reply.
+            waitForTools: true,
+            onStreamEvent: async (event: StreamEvent) => {
+              switch (event.type) {
+                case 'tool-call':
+                  toolCallQueue.enqueue({
+                    type: 'tool-call',
+                    toolCall: event,
+                  })
+
+                  break
+                case 'tool-result':
+                  toolCallQueue.enqueue({
+                    type: 'tool-call-result',
+                    id: event.toolCallId,
+                    result: event.result,
+                  })
+
+                  break
+                case 'tool-error':
+                  toolCallQueue.enqueue({
+                    type: 'tool-call-result',
+                    id: event.toolCallId,
+                    isError: true,
+                    result: event.result,
+                  })
+
+                  break
+                case 'text-delta':
+                  if (!llmFirstTokenEmitted) {
+                    llmFirstTokenEmitted = true
+                    llmSpan.addEvent(IOEvents.LLMFirstToken, {
+                      [IOAttributes.LLM_TTFT]: performance.now() - llmRequestTs,
+                    })
+                  }
+                  fullText += event.text
+                  await parser.consume(event.text)
+                  break
+                case 'finish':
+                  break
+                case 'error':
+                  throw event.error ?? new Error('Stream error')
+              }
+            },
+          })
+        }
 
         llmSpan.setAttribute(IOAttributes.LLMTextLength, fullText.length)
       }
@@ -511,8 +622,9 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
           apiKey: chatConfig.apiKey || '',
           model: options.model,
         }
-        // 同步 LLM 配置给活动总结用
+        // 同步 LLM 配置给活动总结和中期记忆用
         activityLog.setSummarizeConfig(summarizeConfig)
+        memoryRepo.setLLMConfig(summarizeConfig)
         lastExtractionConfig = summarizeConfig
         extractionBatch.push({ userMessage: sendingMessage, assistantMessage: fullText })
         if (extractionBatch.length >= EXTRACTION_BATCH_SIZE) {
