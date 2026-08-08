@@ -478,6 +478,10 @@ export const stateMachine = {
   /** V3 核心：获取当前状态缓冲区（同时记录快照用于下次 delta 比较） */
   getBuffer: () => { tick(); return getBufferAndSnapshot() },
 
+  /** 🔥 轻量访问器：仅返回 recentEvents，不触发 tick/衰减/快照。
+   *  情感状态机切断后仍需要 [刚刚] 注入。 */
+  getRecentEvents: () => { ensureInit(); return currentRecentEvents },
+
   /** 获取参数变化 delta：{ current, previous }，previous 为 null 表示首次 */
   getParamsDelta: () => { ensureInit(); return getParamsDelta() },
 

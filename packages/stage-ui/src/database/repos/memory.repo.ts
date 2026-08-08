@@ -72,6 +72,9 @@ importance 取 0 到 1。若没有可提取记忆，返回 []。
 // Storage helpers
 // ============================================================================
 
+/** 活跃记忆上限。超出后按重要性从低到高标记 superseded。 */
+const MAX_ACTIVE_MEMORIES = 100
+
 const STORAGE_KEY = 'local:memory'
 
 function normalize(text: string): string {
@@ -238,6 +241,20 @@ async function upsert(incoming: Omit<MemoryItem, 'id' | 'created_at' | 'updated_
   }
 
   await writeAll(all)
+
+  // 上限控制：活跃记忆超过 MAX_ACTIVE_MEMORIES 时，重要性最低的标记 superseded
+  const actives = all.filter(m => m.status === 'active')
+  if (actives.length > MAX_ACTIVE_MEMORIES) {
+    const sorted = [...actives].sort((a, b) => a.importance - b.importance)
+    const toRemove = sorted.slice(0, actives.length - MAX_ACTIVE_MEMORIES)
+    for (const m of toRemove) {
+      m.status = 'superseded'
+      m.updated_at = now
+    }
+    await writeAll(all)
+    console.log(`[中期记忆] 上限控制: ${toRemove.length} 条低重要性记忆标记为 superseded (活跃 ${actives.length} → ${MAX_ACTIVE_MEMORIES})`)
+  }
+
   return added
 }
 

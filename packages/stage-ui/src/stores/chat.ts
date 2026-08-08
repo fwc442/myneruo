@@ -424,7 +424,7 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
         if (bjState) stateMachine.setRecentEvents(bjState)
 
         // Q2: 保存 [刚刚]——Phase 1 的 stream 会消费掉它，Phase 2 需要恢复
-        const savedRecentEvents = stateMachine.getBuffer().recentEvents
+        const savedRecentEvents = stateMachine.getRecentEvents()
 
         // ---- Q2: Phase 1 - 行动决策 ----
         // 蝉先决定：想做一件事，还是单纯聊天？
@@ -436,6 +436,8 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
 
 想做 → 先调工具，拿到真实结果后再说话。
        ⚠️ 没调工具就是没做，不许在文字里假装做了。
+
+不想说话 → 调用 builtIn_noReply，本次直接结束。调用一次即可。
 
 只想说话 → 正常回复就好。
 ══════════════`
@@ -453,49 +455,71 @@ export const useChatOrchestratorStore = defineStore('chat-orchestrator', () => {
         let phase1HadTools = false
         const phase1Results: string[] = []
 
-        await llmStore.stream(options.model, options.chatProvider, phase1Messages, {
-          headers,
-          tools: options.tools,
-          waitForTools: true,
-          onStreamEvent: async (event: StreamEvent) => {
-            switch (event.type) {
-              case 'tool-call':
-                phase1HadTools = true
-                toolCallQueue.enqueue({
-                  type: 'tool-call',
-                  toolCall: event,
-                })
-                break
-              case 'tool-result':
-                phase1Results.push(
-                  typeof event.result === 'string' ? event.result : JSON.stringify(event.result),
-                )
-                toolCallQueue.enqueue({
-                  type: 'tool-call-result',
-                  id: event.toolCallId,
-                  result: event.result,
-                })
-                break
-              case 'tool-error':
-                toolCallQueue.enqueue({
-                  type: 'tool-call-result',
-                  id: event.toolCallId,
-                  isError: true,
-                  result: event.result,
-                })
-                break
-              case 'text-delta':
-                phase1Text += event.text
-                break
-              case 'finish':
-                break
-              case 'error':
-                throw event.error ?? new Error('Stream error')
-            }
-          },
-        })
+        // noReply 一旦调用立即中断 Phase 1，防止 waitForTools 循环中重复调用
+        const phase1Abort = new AbortController()
+
+        try {
+          await llmStore.stream(options.model, options.chatProvider, phase1Messages, {
+            headers,
+            tools: options.tools,
+            waitForTools: true,
+            abortSignal: phase1Abort.signal,
+            onStreamEvent: async (event: StreamEvent) => {
+              switch (event.type) {
+                case 'tool-call':
+                  phase1HadTools = true
+                  toolCallQueue.enqueue({
+                    type: 'tool-call',
+                    toolCall: event,
+                  })
+                  break
+                case 'tool-result':
+                  phase1Results.push(
+                    typeof event.result === 'string' ? event.result : JSON.stringify(event.result),
+                  )
+                  toolCallQueue.enqueue({
+                    type: 'tool-call-result',
+                    id: event.toolCallId,
+                    result: event.result,
+                  })
+                  if ((window as any).__suppressReply) {
+                    console.log('[chat] Phase 1 noReply 已调用，中断流')
+                    phase1Abort.abort()
+                  }
+                  break
+                case 'tool-error':
+                  toolCallQueue.enqueue({
+                    type: 'tool-call-result',
+                    id: event.toolCallId,
+                    isError: true,
+                    result: event.result,
+                  })
+                  break
+                case 'text-delta':
+                  phase1Text += event.text
+                  break
+                case 'finish':
+                  break
+                case 'error':
+                  throw event.error ?? new Error('Stream error')
+              }
+            },
+          })
+        }
+        catch (err) {
+          // noReply 中断流 → AbortError 是预期行为，不是错误
+          if ((err as any)?.name !== 'AbortError' || !(window as any).__suppressReply) {
+            throw err
+          }
+        }
 
         if (phase1HadTools && phase1Results.length > 0) {
+          // builtIn_noReply：蝉选择了不回复，跳过 Phase 2
+          if ((window as any).__suppressReply) {
+            fullText = ''
+            console.log('[chat] Phase 1 后蝉选择了不回复，跳过 Phase 2')
+          }
+          else {
           // 恢复 [刚刚]——Phase 1 的 stream 消费了它，Phase 2 需要游戏状态等上下文
           if (savedRecentEvents) {
             stateMachine.setRecentEvents(savedRecentEvents)
@@ -525,6 +549,7 @@ ${phase1Results.join('\n')}
             }
           }
           // 继续走 Phase 2 stream——正常流式输出到 UI
+          }
         }
         else {
           // 蝉只想聊天。Phase 1 的文字就是回复，跳过 Phase 2。
@@ -534,57 +559,71 @@ ${phase1Results.join('\n')}
           }
         }
 
-        // Phase 2: 仅当蝉调了工具时走这里（正常流式输出到 UI）
-        if (!fullText) {
-          await llmStore.stream(options.model, options.chatProvider, newMessages as Message[], {
-            headers,
-            tools: options.tools,
-            // NOTICE: xsai stream may emit `finish` before tool steps continue, so keep waiting until
-            // the final non-tool finish to avoid ending the chat turn with no assistant reply.
-            waitForTools: true,
-            onStreamEvent: async (event: StreamEvent) => {
-              switch (event.type) {
-                case 'tool-call':
-                  toolCallQueue.enqueue({
-                    type: 'tool-call',
-                    toolCall: event,
-                  })
+        // Phase 2: 仅当蝉调了工具且未选择不回复时走这里
+        if (!fullText && !(window as any).__suppressReply) {
+          const phase2Abort = new AbortController()
 
-                  break
-                case 'tool-result':
-                  toolCallQueue.enqueue({
-                    type: 'tool-call-result',
-                    id: event.toolCallId,
-                    result: event.result,
-                  })
-
-                  break
-                case 'tool-error':
-                  toolCallQueue.enqueue({
-                    type: 'tool-call-result',
-                    id: event.toolCallId,
-                    isError: true,
-                    result: event.result,
-                  })
-
-                  break
-                case 'text-delta':
-                  if (!llmFirstTokenEmitted) {
-                    llmFirstTokenEmitted = true
-                    llmSpan.addEvent(IOEvents.LLMFirstToken, {
-                      [IOAttributes.LLM_TTFT]: performance.now() - llmRequestTs,
+          try {
+            await llmStore.stream(options.model, options.chatProvider, newMessages as Message[], {
+              headers,
+              tools: options.tools,
+              // NOTICE: xsai stream may emit `finish` before tool steps continue, so keep waiting until
+              // the final non-tool finish to avoid ending the chat turn with no assistant reply.
+              waitForTools: true,
+              abortSignal: phase2Abort.signal,
+              onStreamEvent: async (event: StreamEvent) => {
+                switch (event.type) {
+                  case 'tool-call':
+                    toolCallQueue.enqueue({
+                      type: 'tool-call',
+                      toolCall: event,
                     })
-                  }
-                  fullText += event.text
-                  await parser.consume(event.text)
-                  break
-                case 'finish':
-                  break
-                case 'error':
-                  throw event.error ?? new Error('Stream error')
-              }
-            },
-          })
+
+                    break
+                  case 'tool-result':
+                    toolCallQueue.enqueue({
+                      type: 'tool-call-result',
+                      id: event.toolCallId,
+                      result: event.result,
+                    })
+                    if ((window as any).__suppressReply) {
+                      console.log('[chat] Phase 2 noReply 已调用，中断流')
+                      phase2Abort.abort()
+                    }
+
+                    break
+                  case 'tool-error':
+                    toolCallQueue.enqueue({
+                      type: 'tool-call-result',
+                      id: event.toolCallId,
+                      isError: true,
+                      result: event.result,
+                    })
+
+                    break
+                  case 'text-delta':
+                    if (!llmFirstTokenEmitted) {
+                      llmFirstTokenEmitted = true
+                      llmSpan.addEvent(IOEvents.LLMFirstToken, {
+                        [IOAttributes.LLM_TTFT]: performance.now() - llmRequestTs,
+                      })
+                    }
+                    fullText += event.text
+                    await parser.consume(event.text)
+                    break
+                  case 'finish':
+                    break
+                  case 'error':
+                    throw event.error ?? new Error('Stream error')
+                }
+              },
+            })
+          }
+          catch (err) {
+            if ((err as any)?.name !== 'AbortError' || !(window as any).__suppressReply) {
+              throw err
+            }
+          }
         }
 
         llmSpan.setAttribute(IOAttributes.LLMTextLength, fullText.length)
@@ -595,6 +634,16 @@ ${phase1Results.join('\n')}
       }
 
       await parser.end()
+
+      // builtIn_noReply：蝉选择不回复，清空文字但保留工具调用切片
+      // 这样下一轮聊天记录里蝉能看到自己调用了 builtIn_noReply
+      if ((window as any).__suppressReply) {
+        delete (window as any).__suppressReply
+        fullText = ''
+        buildingMessage.content = ''
+        buildingMessage.slices = buildingMessage.slices.filter(s => s.type !== 'text')
+        console.log('[chat] 蝉选择了不回复')
+      }
 
       if (!isStaleGeneration() && buildingMessage.slices.length > 0) {
         chatSession.appendSessionMessage(sessionId, toRaw(buildingMessage))

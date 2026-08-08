@@ -86,8 +86,7 @@ let noInputTimer: ReturnType<typeof setTimeout> | null = null
 let thinEmptyCount = 0
 let isSending = false
 
-// 标签变化追踪：缓存上次 tick 的 label 文本，比对判断是否跨阈值
-let lastLabelSnapshot: { energy: string; mood: string; playDrive: string } | null = null
+// 标签变化追踪：已随情感状态机切断移除（2026-07-26）
 let lastActivity = ''
 let lastProgressLabel = '' // S6：进度条标签变化追踪
 
@@ -110,38 +109,27 @@ async function checkForChanges(): Promise<{
   hasChanges: boolean
   chatLine: string
 }> {
-  stateMachine.tick()
+  // 🔥 情感状态机已切断，不再调用 stateMachine.tick()
 
   // 清空上一轮 [刚刚]——已被上一次 LLM 调用消费
   stateMachine.setRecentEvents('')
 
   const events = getPendingEvents()
-  const buffer = stateMachine.getBuffer()
 
   const parts: string[] = []
 
-  // 标签变化检测：直接比较 label.state 文本，不侵入状态机的阈值逻辑
-  if (lastLabelSnapshot) {
-    if (buffer.energy.state !== lastLabelSnapshot.energy) {
-      parts.push(buffer.energy.state || '精力恢复。')
-    }
-    if (buffer.mood.state !== lastLabelSnapshot.mood) {
-      parts.push(buffer.mood.state || '心情平复。')
-    }
-    if (buffer.playDrive.state !== lastLabelSnapshot.playDrive) {
-      parts.push(buffer.playDrive.state || '玩欲回归中性。')
-    }
-  }
+  // 🔥 标签变化检测已移除——精力/心情/玩欲不再注入（2026-07-26）
 
-  // 活动变化检测
-  if (buffer.activity !== lastActivity) {
-    if (buffer.activity) {
-      parts.push(`正在${buffer.activity}`)
+  // 活动变化检测：直接读 activityLog，不再经 stateMachine
+  const actNow = activityLog.getCurrent()?.what ?? ''
+  if (actNow !== lastActivity) {
+    if (actNow) {
+      parts.push(`正在${actNow}`)
     }
     else if (lastActivity) {
       parts.push('活动结束。')
     }
-    lastActivity = buffer.activity
+    lastActivity = actNow
   }
 
   // 事件（S6 事件合成引擎接入点）
@@ -192,12 +180,7 @@ async function checkForChanges(): Promise<{
   		    parts.push(bjSummary)
   		    console.log("[💓 心跳] 21点状态已注入 [刚刚]")
   		  }
-  // 保存快照供下次对比
-  lastLabelSnapshot = {
-    energy: buffer.energy.state,
-    mood: buffer.mood.state,
-    playDrive: buffer.playDrive.state,
-  }
+  // 🔥 标签快照已移除（2026-07-26）
 
   if (parts.length > 0) {
     const summary = parts.join(' ')
@@ -345,9 +328,9 @@ async function triggerThinPulse(): Promise<void> {
 
 async function triggerFullPulse(): Promise<void> {
   try {
-    stateMachine.tick()
+    // 🔥 stateMachine.tick() 已移除——情感状态机切断（2026-07-26）
     activityLog.checkTimeout()
-    console.log('[💓 心跳] 完整脉搏 — tick + activity check（S5 弱化，S7 恢复）')
+    console.log('[💓 心跳] 完整脉搏 — activity check（S5 弱化）')
   }
   catch (err) {
     console.error('[💓 心跳] 完整脉搏失败:', err)
@@ -406,10 +389,9 @@ function stop(): void {
 
 function status(): { running: boolean; thinEmptyCount: number } {
   const running = fullTimer !== null
-  const params = stateMachine.getParams()
   const gap = ((Date.now() - lastHumanInputTime) / 60000).toFixed(1)
   console.log(`[💓 心跳] ${running ? '运行中' : '已停止'} | 空跑: ${thinEmptyCount} | 距上次人输入: ${gap}min`)
-  console.log(`  蝉: 精力${Math.round(params.energy)}% 心情${Math.round(params.mood)}% 玩欲${Math.round(params.playDrive)}%`)
+  // 🔥 情感参数展示已移除（2026-07-26）
   return { running, thinEmptyCount }
 }
 
@@ -424,10 +406,11 @@ export const heartbeat = {
   status,
   _previewThin: () => checkForChanges(), // 返回 Promise
   _previewFull: () => {
-    stateMachine.tick()
+    // 🔥 stateMachine.tick() 已移除（2026-07-26）
     activityLog.checkTimeout()
-    const b = stateMachine.getBuffer()
-    return { activity: b.activity, recentEvents: b.recentEvents, params: stateMachine.getParams() }
+    const recentEvents = stateMachine.getRecentEvents()
+    const current = activityLog.getCurrent()
+    return { activity: current?.what ?? '', recentEvents }
   },
   /** chat.ts 在收到人输入时调用 */
   _noteHumanInput: noteHumanInput,

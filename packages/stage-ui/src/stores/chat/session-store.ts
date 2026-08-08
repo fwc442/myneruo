@@ -155,7 +155,19 @@ export const useChatSessionStore = defineStore('chat-session', () => {
     void persistSession(sessionId)
   }
 
+  /** 渲染进程内存中保留的最大消息数。系统提示词始终保留。 */
+  const MAX_IN_MEMORY_MESSAGES = 50
+
   function replaceSessionMessages(sessionId: string, next: ChatHistoryItem[], options?: { persist?: boolean }) {
+    if (next.length > MAX_IN_MEMORY_MESSAGES) {
+      const systemMsg = next.find(m => m.role === 'system')
+      const nonSystem = next.filter(m => m.role !== 'system')
+      const keepCount = systemMsg ? MAX_IN_MEMORY_MESSAGES - 1 : MAX_IN_MEMORY_MESSAGES
+      next = systemMsg
+        ? [systemMsg, ...nonSystem.slice(-keepCount)]
+        : nonSystem.slice(-keepCount)
+    }
+
     sessionMessages.value[sessionId] = next
 
     if (options?.persist !== false)

@@ -34,7 +34,7 @@ import { ContextUpdateStrategy } from '@proj-airi/server-sdk'
 import { nanoid } from 'nanoid'
 
 import { useChatContextStore } from '../../stores/chat/context-store'
-import { stateMachine } from './state-machine.repo'
+// 🔥 stateMachine import 已移除——情感状态机切断（2026-07-26）
 
 // ============================================================================
 // 配置
@@ -123,12 +123,9 @@ function resolveActiveLabel(bar: ProgressBar): string {
   return ''
 }
 
-function applyParamEffect(effect: NonNullable<ProgressThreshold['paramEffect']>): void {
-  const params = stateMachine.getParams()
-  if (effect.mood) stateMachine.set('mood', params.mood + effect.mood)
-  if (effect.energy) stateMachine.set('energy', params.energy + effect.energy)
-  if (effect.playDrive) stateMachine.set('playDrive', params.playDrive + effect.playDrive)
-}
+// 🔥 情感状态机已切断——applyParamEffect 已移除（2026-07-26）
+// 进度条标签仍然触发，但不再修改精力/心情/玩欲参数。
+// 微调模型就位后恢复 stateMachine.set() 调用。
 
 /** 社交温度标签变化时推送 context:update 到侧通道 */
 function syncSocialContext(): void {
@@ -159,8 +156,8 @@ function adjustProgressBar(bar: ProgressBar, delta: number): void {
       if (t.label === newLabel && t.paramEffect) {
         // 只在向下跨过阈值时应用 effect（value 变小 → 负面标签触发）
         if (bar.value < oldValue) {
-          applyParamEffect(t.paramEffect)
-          console.log(`[S6 事件引擎] 进度条"${bar.name}" ${oldValue}→${bar.value}，触发标签"${newLabel}"，应用 paramEffect`)
+          // 🔥 applyParamEffect 已空转——情感状态机切断（2026-07-26）
+          console.log(`[S6 事件引擎] 进度条"${bar.name}" ${oldValue}→${bar.value}，触发标签"${newLabel}"`)
         }
       }
     }
